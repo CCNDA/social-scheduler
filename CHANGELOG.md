@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.4.0] - 2026-12-09 —— W4 Direct Meta Graph API Dispatcher & WAL Hot Backup
+
+- Implement single-path local scheduler direct dispatch engine (`tools/social_dispatch.py`) with SQLite `BEGIN IMMEDIATE` atomic target claim locking, latest-2-posts + 5-minute duplicate guard, all 3 Facebook posting modes (`photos`+appended link / link-card `feed` / text-only `feed`), `META_FB_UNPUBLISHED_TEST_MODE=true` (`published=false`), Instagram two-step container publishing with existing `remote_container_id` status inspection on retry, automatic 1-retry cap, `--dry-run`, and token/secret masking.
+- Implement consistent SQLite WAL hot backup script (`tools/backup_sqlite.sh`) using SQLite backup API + `PRAGMA integrity_check` verification and automatic 30-backup retention rotation.
+- Add automated dispatcher test suite (`tests/test_dispatch.py`) verifying atomic claiming, duplicate prevention, FB 3 modes, IG container reuse, retry cap + `partial_failed` aggregation, secret masking, and `--dry-run`.
+
 ## [0.3.0] - 2026-12-09 —— W3 Approval Workflow, RBAC Guards & Pluggable Notifier
 
 - Implement complete approval state machine in `lib/store.php` and `public/api.php`: submit (`draft` -> `pending_approval`), routine self-approval (`self_routine`), approver approval (`approver`), mandatory-reason rejection back to `draft` preserving uploaded image, role-based reschedule (`reschedule` vs `edit_after_approve`), cancel with `dispatching` mutex (409) and unreferenced image cleanup, and selective retry of `failed` targets without re-sending `published` targets.
