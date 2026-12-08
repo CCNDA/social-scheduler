@@ -2,9 +2,9 @@
 declare(strict_types=1);
 
 /**
- * Same-origin JSON API for Social Scheduler (W2).
+ * Same-origin JSON API for Social Scheduler (W2 + W3).
  *
- * Enforces SSO Email header identity, RBAC (service_token & viewer denied writes),
+ * Enforces SSO Email header identity, RBAC (service_token & viewer denied writes/approvals),
  * Same-Origin Origin/Referer check, and CSRF token verification on all POST endpoints.
  */
 
@@ -13,10 +13,9 @@ require_once dirname(__DIR__) . '/lib/html.php';
 require_once dirname(__DIR__) . '/lib/auth.php';
 require_once dirname(__DIR__) . '/lib/media.php';
 require_once dirname(__DIR__) . '/lib/store.php';
+require_once dirname(__DIR__) . '/lib/notifier.php';
 
 /**
- * Core API dispatcher separated from global SAPI emission for clean automated testing.
- *
  * @param array<string, mixed> $config
  * @param array<string, mixed> $server
  * @param array<string, mixed> $get
@@ -104,6 +103,8 @@ function social_handle_api_request(
                             'approval_type' => isset($get['approval_type']) ? (string) $get['approval_type'] : '',
                             'routine_category' => isset($get['routine_category']) ? (string) $get['routine_category'] : '',
                             'post_id' => isset($get['post_id']) ? (int) $get['post_id'] : 0,
+                            'date_from' => isset($get['date_from']) ? (string) $get['date_from'] : '',
+                            'date_to' => isset($get['date_to']) ? (string) $get['date_to'] : '',
                         ]),
                     ],
                 ],
@@ -111,7 +112,7 @@ function social_handle_api_request(
             };
         }
 
-        // POST actions
+        // POST multipart upload
         if ($action === 'upload_image') {
             $file = $files['image'] ?? null;
             if (!is_array($file) || !isset($file['error'])) {
@@ -157,28 +158,80 @@ function social_handle_api_request(
             }
         }
 
+        $cleanupOrphan = static function (string $key) use ($config): void {
+            if ($key === '') {
+                return;
+            }
+            try {
+                social_delete_stored_image($config, $key);
+            } catch (Throwable $e) {
+                error_log('social-scheduler orphan image cleanup warning: ' . $e->getMessage());
+            }
+        };
+
         if ($action === 'save_post') {
             $postId = isset($json['id']) && is_numeric($json['id']) ? (int) $json['id'] : 0;
-            if ($postId > 0) {
-                $res = social_update_post($pdo, $config, $user, $postId, $json);
-            } else {
-                $res = social_create_post($pdo, $config, $user, $json);
+            $res = $postId > 0
+                ? social_update_post($pdo, $config, $user, $postId, $json)
+                : social_create_post($pdo, $config, $user, $json);
+            $cleanupOrphan($res['orphaned_image_key']);
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice']]];
+        }
+
+        if ($action === 'submit_post') {
+            $postId = (int) ($json['id'] ?? 0);
+            if ($postId <= 0) {
+                throw new SocialValidationException(['請提供有效的貼文編號。']);
             }
-            if ($res['orphaned_image_key'] !== '') {
-                try {
-                    social_delete_stored_image($config, $res['orphaned_image_key']);
-                } catch (Throwable $e) {
-                    error_log('social-scheduler orphan image cleanup warning: ' . $e->getMessage());
-                }
+            $res = social_submit_post($pdo, $config, $user, $postId);
+            $notif = social_notify_review_requested($config, $res['post']);
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice'], 'notification' => $notif]];
+        }
+
+        if ($action === 'approve_post') {
+            $postId = (int) ($json['id'] ?? 0);
+            if ($postId <= 0) {
+                throw new SocialValidationException(['請提供有效的貼文編號。']);
             }
-            return [
-                'status' => 200,
-                'body' => [
-                    'ok' => true,
-                    'post' => $res['post'],
-                    'notice' => $res['notice'],
-                ],
-            ];
+            $res = social_approve_post($pdo, $config, $user, $postId);
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice']]];
+        }
+
+        if ($action === 'reject_post') {
+            $postId = (int) ($json['id'] ?? 0);
+            if ($postId <= 0) {
+                throw new SocialValidationException(['請提供有效的貼文編號。']);
+            }
+            $res = social_reject_post($pdo, $config, $user, $postId, (string) ($json['reason'] ?? ''));
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice']]];
+        }
+
+        if ($action === 'reschedule_post') {
+            $postId = (int) ($json['id'] ?? 0);
+            if ($postId <= 0) {
+                throw new SocialValidationException(['請提供有效的貼文編號。']);
+            }
+            $res = social_reschedule_post($pdo, $config, $user, $postId, (string) ($json['scheduled_at'] ?? ''));
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice']]];
+        }
+
+        if ($action === 'cancel_post') {
+            $postId = (int) ($json['id'] ?? 0);
+            if ($postId <= 0) {
+                throw new SocialValidationException(['請提供有效的貼文編號。']);
+            }
+            $res = social_cancel_post($pdo, $config, $user, $postId, (string) ($json['note'] ?? ''));
+            $cleanupOrphan($res['orphaned_image_key']);
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice']]];
+        }
+
+        if ($action === 'retry_post') {
+            $postId = (int) ($json['id'] ?? 0);
+            if ($postId <= 0) {
+                throw new SocialValidationException(['請提供有效的貼文編號。']);
+            }
+            $res = social_retry_post($pdo, $config, $user, $postId);
+            return ['status' => 200, 'body' => ['ok' => true, 'post' => $res['post'], 'notice' => $res['notice'], 'retried_count' => $res['retried_count']]];
         }
 
         if ($action === 'remove_image') {

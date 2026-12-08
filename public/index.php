@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /**
- * Main web entrypoint for Social Scheduler (W2: Post Editor + Weekly/List Calendar).
+ * Main web entrypoint for Social Scheduler (W2 + W3: Editor, Calendar, Approval & Immutable Audit).
  *
  * All branding, theme colors, channels, roles, and quick publish times are injected
  * exclusively from external configuration files (`SOCIAL_CONFIG_DIR`).
@@ -14,8 +14,6 @@ require_once dirname(__DIR__) . '/lib/auth.php';
 require_once dirname(__DIR__) . '/lib/store.php';
 
 /**
- * Render the main HTML shell (callable from CLI tests with custom config/server).
- *
  * @param array<string, mixed> $config
  * @param array<string, mixed> $user
  * @param list<array<string, mixed>> $posts
@@ -140,7 +138,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
         發文日曆 <span class="tab-count" id="cnt-cal"><?= count($posts) ?></span>
       </button>
       <button type="button" class="tab-btn" role="tab" id="tab-approval" aria-selected="false" aria-controls="view-approval">
-        待核可與稽核紀錄 <span class="tab-count" id="cnt-pending"><?= $pendingCount ?></span>
+        待核可與稽核 <span class="tab-count" id="cnt-pending"><?= $pendingCount ?></span>
       </button>
     </nav>
   </div>
@@ -155,7 +153,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
         <div class="form-hd">
           <div>
             <h2 id="form-heading">建立新貼文</h2>
-            <p class="hint" id="form-hint">寫好文案、選粉專與排程時間即可儲存草稿。僅發 FB 可不附圖；勾選 IG 時須附一張圖片（後端驗證格式並轉存乾淨 .jpg）。</p>
+            <p class="hint" id="form-hint">寫好文案、選粉專與排程時間即可送出或先存草稿。僅發 FB 可不附圖；勾選 IG 時須附一張圖片（後端驗證格式並轉存乾淨 .jpg）。</p>
           </div>
           <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-new-post">改建新貼文</button>
         </div>
@@ -168,7 +166,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
 
         <?php if (empty($user['can_write'])): ?>
         <div class="alert alert-info">
-          目前為唯讀成員身分，僅可檢視發文日曆與稽核紀錄，無法新增或編輯貼文。
+          目前為唯讀成員身分，僅可檢視發文日曆、待核可與稽核紀錄，無法新增、編輯或核可貼文。
         </div>
         <?php endif; ?>
 
@@ -215,13 +213,13 @@ function social_render_main_page(array $config, array $user, array $posts, array
         </fieldset>
 
         <fieldset class="field">
-          <legend class="lbl">貼文類型（對應核可規則） <span class="req">*</span></legend>
+          <legend class="lbl">核可方式 <span class="req">*</span></legend>
           <div class="radio-group">
             <label class="radio-card is-selected" id="card-routine">
               <input type="radio" name="is_routine" value="1" checked>
               <span>
                 <strong>例行貼文</strong>
-                <span>適用例行自核並保留自核類別稽核紀錄</span>
+                <span>授權編輯可自核排程，並完整留存自核類別稽核紀錄</span>
               </span>
             </label>
             <label class="radio-card" id="card-nonroutine">
@@ -245,9 +243,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
         <div class="field">
           <label class="lbl" for="post-title">日曆顯示標題（內部辨識用，限 60 字） <span class="req">*</span></label>
           <input type="text" id="post-title" name="title" maxlength="60" placeholder="例如：本週線上讀書會預告">
-          <div class="field-meta">
-            <span id="title-count">0／60 字</span>
-          </div>
+          <div class="field-meta"><span id="title-count">0／60 字</span></div>
         </div>
 
         <div class="field">
@@ -305,7 +301,8 @@ function social_render_main_page(array $config, array $user, array $posts, array
         </div>
 
         <div class="btn-row">
-          <button type="submit" class="btn btn-primary" id="btn-save-draft" <?= empty($user['can_write']) ? 'disabled' : '' ?>>儲存草稿</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-main" <?= empty($user['can_write']) ? 'disabled' : '' ?>>例行貼文自核並排程</button>
+          <button type="submit" class="btn btn-secondary" id="btn-save-draft" <?= empty($user['can_write']) ? 'disabled' : '' ?>>儲存草稿</button>
           <button type="button" class="btn btn-secondary" id="btn-reset-form">清空表單</button>
         </div>
       </form>
@@ -381,8 +378,14 @@ function social_render_main_page(array $config, array $user, array $posts, array
   </section>
 
   <section id="view-approval" class="panel hidden" role="tabpanel" aria-labelledby="tab-approval">
-    <h2>待核可與不可變稽核紀錄</h2>
-    <p class="hint">檢視貼文核可狀態與資料庫不可變稽核紀錄（支援依編輯自核 `self_routine` 與例行類別篩選）。W3 階段將啟用送審、核可、退回與改時操作。</p>
+    <h2>待核可與排程管理</h2>
+    <p class="hint">非例行貼文由<?= h((string) $roles['approver_display_name']) ?>審核（核可或填原因退回草稿）；已核可貼文可調整時間或取消，失敗目標可單獨重試。</p>
+    <div id="approval-queue" class="post-list"></div>
+
+    <hr class="section-sep">
+
+    <h2>不可變稽核紀錄（支援自核清單篩選）</h2>
+    <p class="hint">所有建立、送審、自核、主管核可、退回、核可後修改、改時、取消與發布結果均由資料庫層級鎖定只可追加。</p>
 
     <div class="filter-bar">
       <select id="audit-filter-type" aria-label="依核可類型篩選">
@@ -438,7 +441,7 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
         header('X-Frame-Options: DENY');
         header('Referrer-Policy: same-origin');
         echo social_render_main_page($config, $user, $posts, $auditLogs, $csrf);
-    } catch (SocialAuthException $e) {
+    } catch (SocialAuthException) {
         social_render_error_page('存取受限（403）', '請透過組織 SSO 登入後再存取本平台（服務權杖與未登入請求無權存取）。', 403);
     } catch (Throwable $e) {
         error_log('social-scheduler index error: ' . $e->getMessage());

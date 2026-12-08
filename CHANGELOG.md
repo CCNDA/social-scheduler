@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.3.0] - 2026-12-09 —— W3 Approval Workflow, RBAC Guards & Pluggable Notifier
+
+- Implement complete approval state machine in `lib/store.php` and `public/api.php`: submit (`draft` -> `pending_approval`), routine self-approval (`self_routine`), approver approval (`approver`), mandatory-reason rejection back to `draft` preserving uploaded image, role-based reschedule (`reschedule` vs `edit_after_approve`), cancel with `dispatching` mutex (409) and unreferenced image cleanup, and selective retry of `failed` targets without re-sending `published` targets.
+- Implement pluggable review notifier (`lib/notifier.php`) supporting `none`, `webhook`, `email`, and `telegram` strictly as plain text summary + platform review URL (no external approve buttons bypassing SSO, with token masking).
+- Extend `public/index.php` and `public/assets/app.js` with editor submit/self-approve primary actions, approval queue actions, and `self_routine` / `routine_category` immutable audit log filtering.
+- Add automated W3 tests (`tests/test_auth.php`, `tests/test_w3_workflow.php`) covering all 4 roles, `service_token` 403 enforcement across every write endpoint, state transitions, notifier contract, and DB trigger immutability.
+
 ## [0.2.0] - 2026-12-08 —— W2 Post Editor, Media Pipeline & Publishing Calendar
 
 - Implement standalone PHP 8.3 core modules (`lib/config.php`, `lib/html.php`, `lib/auth.php`, `lib/media.php`, `lib/store.php`, `lib/notifier.php`) with zero external framework dependencies.

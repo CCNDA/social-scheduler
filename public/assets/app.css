@@ -734,3 +734,5 @@ footer {
   .tab-btn { flex: 1 1 auto; justify-content: center; padding: 9px 10px; font-size: 14px; }
   .btn-row .btn { width: 100%; }
 }
+
+.section-sep { border: 0; border-top: 1px solid var(--line); margin: 22px 0; }
