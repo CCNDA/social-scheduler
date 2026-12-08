@@ -1,0 +1,1519 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>社群排程與核可（W1 開源草圖）</title>
+<!--
+  W1 開源通用版互動草圖（去識別化假資料）
+  - 所有配色、組織名稱、粉專清單、角色與例行類別皆對應外部 config/local/*.json 範本。
+  - 上方工具列提供「預覽身分」與「預覽主題範本」切換，驗證不改程式即可套用不同組織品牌。
+  - 響應式：1440px / 390px / 375px / 320px 無橫向捲軸，對比度均達 >= 4.5:1。
+-->
+<style>
+:root {
+  --brand: #1d5fa7;
+  --brand-hover: #154982;
+  --brand-tint: #eef4fb;
+  --ink: #313131;
+  --muted: #4a4a4a;
+  --bg: #f2f2f2;
+  --card: #ffffff;
+  --line: #d9dee5;
+  --accent: #c05530;
+  --danger: #b20000;
+  --danger-bg: #fdf2f2;
+  --ok: #627d47;
+  --ok-bg: #f2f6ee;
+  --radius-card: 12px;
+  --radius-ctl: 8px;
+  --radius-pill: 999px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: 'Lato', 'Microsoft JhengHei', 'PingFang TC', sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+a { color: var(--brand); }
+a:hover { color: var(--brand-hover); }
+
+:focus-visible {
+  outline: 3px solid var(--brand);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.skip {
+  position: absolute;
+  left: -9999px;
+  top: 8px;
+  background: var(--card);
+  color: var(--brand);
+  padding: 8px 14px;
+  border-radius: var(--radius-ctl);
+  z-index: 20;
+  font-weight: 700;
+}
+.skip:focus { left: 12px; }
+
+.draft-banner {
+  background: var(--ink);
+  color: #ffffff;
+  font-size: 13px;
+  padding: 8px 16px;
+}
+.draft-banner-inner {
+  max-width: 1040px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.role-btn {
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid #8a94a0;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+}
+.role-btn[aria-pressed="true"] {
+  background: var(--brand);
+  border-color: var(--brand);
+  font-weight: 700;
+}
+
+header {
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+.wrap {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 16px;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--brand);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+h1 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.subtitle {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.user-pill {
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 5px 12px;
+}
+.user-pill strong { color: var(--ink); }
+
+nav.tabs {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  flex-wrap: wrap;
+}
+.tab-btn {
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  padding: 9px 16px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.tab-btn[aria-selected="true"] {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #ffffff;
+}
+.tab-count {
+  font-size: 13px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg);
+  color: var(--ink);
+}
+.tab-btn[aria-selected="true"] .tab-count {
+  background: #ffffff;
+  color: var(--brand);
+}
+
+main.wrap { padding-top: 20px; padding-bottom: 40px; }
+
+.panel {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  padding: 20px;
+}
+.panel + .panel { margin-top: 16px; }
+
+h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+.hint {
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 40em;
+}
+
+.compose-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.9fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.field { margin-bottom: 18px; }
+.field label.lbl,
+.field legend.lbl {
+  display: block;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 6px;
+  padding: 0;
+}
+fieldset.field {
+  border: 0;
+  padding: 0;
+  margin: 0 0 18px;
+}
+.req { color: var(--danger); font-weight: 700; }
+
+input[type="text"],
+input[type="url"],
+input[type="date"],
+input[type="time"],
+select,
+textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 15px;
+  color: var(--ink);
+  background: #ffffff;
+  border: 1px solid #b8c2cc;
+  border-radius: var(--radius-ctl);
+  padding: 10px 12px;
+}
+textarea {
+  min-height: 140px;
+  resize: vertical;
+  line-height: 1.65;
+}
+.field-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.channel-list { display: grid; gap: 10px; }
+.channel-row {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  padding: 12px;
+  background: #ffffff;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.channel-info { min-width: 0; flex: 1 1 180px; }
+.channel-name { font-weight: 700; font-size: 15px; color: var(--ink); }
+.channel-note { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.channel-checks { display: flex; flex-wrap: wrap; gap: 8px; }
+.chk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid #b8c2cc;
+  border-radius: var(--radius-ctl);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  background: #ffffff;
+  cursor: pointer;
+  user-select: none;
+}
+.chk-pill input { width: 16px; height: 16px; accent-color: var(--brand); margin: 0; }
+.chk-pill.is-checked {
+  border-color: var(--brand);
+  background: var(--brand-tint);
+  color: var(--brand);
+}
+.chk-pill.is-disabled {
+  background: var(--bg);
+  color: var(--muted);
+  border-style: dashed;
+  cursor: not-allowed;
+  font-weight: 400;
+}
+
+.radio-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.radio-card {
+  border: 1px solid #b8c2cc;
+  border-radius: var(--radius-ctl);
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: #ffffff;
+}
+.radio-card.is-selected {
+  border-color: var(--brand);
+  background: var(--brand-tint);
+}
+.radio-card input { margin-top: 4px; accent-color: var(--brand); }
+.radio-card strong { display: block; font-size: 14px; color: var(--ink); }
+.radio-card span { display: block; font-size: 13px; color: var(--muted); }
+
+.upload-box {
+  border: 1.5px dashed #9aa7b4;
+  border-radius: var(--radius-ctl);
+  padding: 14px;
+  background: var(--bg);
+}
+.upload-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.upload-preview {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  padding: 10px;
+}
+.upload-thumb {
+  width: 64px;
+  height: 64px;
+  border-radius: 6px;
+  background: var(--brand-tint);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--brand);
+  flex: 0 0 auto;
+  overflow: hidden;
+}
+.upload-thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+.time-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.quick-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.chip-btn {
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: #ffffff;
+  color: var(--ink);
+  cursor: pointer;
+}
+.chip-btn:hover { border-color: var(--brand); color: var(--brand); }
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.btn {
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  padding: 10px 18px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid transparent;
+  cursor: pointer;
+  line-height: 1.3;
+}
+.btn-primary { background: var(--brand); color: #ffffff; }
+.btn-primary:hover { background: var(--brand-hover); }
+.btn-ok { background: var(--ok); color: #ffffff; }
+.btn-secondary { background: #ffffff; color: var(--ink); border-color: #b8c2cc; }
+.btn-secondary:hover { border-color: var(--brand); color: var(--brand); }
+.btn-danger { background: #ffffff; color: var(--danger); border-color: var(--danger); }
+.btn-danger:hover { background: var(--danger-bg); }
+.btn-sm { font-size: 14px; padding: 7px 13px; }
+
+.alert {
+  border-radius: var(--radius-ctl);
+  padding: 12px 14px;
+  font-size: 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+}
+.alert-danger { border-color: var(--danger); background: var(--danger-bg); color: var(--danger); }
+.alert-ok { border-color: var(--ok); background: var(--ok-bg); color: var(--ink); }
+.alert-info { border-color: var(--brand); background: var(--brand-tint); color: var(--ink); }
+
+.preview-box {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: #ffffff;
+  padding: 16px;
+  position: sticky;
+  top: 16px;
+}
+.phone-frame {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #ffffff;
+  overflow: hidden;
+  margin-top: 10px;
+}
+.phone-hd {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.phone-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--brand);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.phone-page { font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.25; }
+.phone-time { font-size: 12px; color: var(--muted); }
+.phone-body {
+  padding: 12px;
+  font-size: 14px;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.phone-img {
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+.phone-img img { display: block; width: 100%; max-height: 220px; object-fit: cover; }
+.phone-img.has-img { padding: 0; }
+
+.cal-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.seg {
+  display: inline-flex;
+  border: 1px solid #b8c2cc;
+  border-radius: var(--radius-ctl);
+  overflow: hidden;
+}
+.seg button {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 7px 14px;
+  border: 0;
+  background: #ffffff;
+  color: var(--ink);
+  cursor: pointer;
+}
+.seg button[aria-pressed="true"] { background: var(--brand); color: #ffffff; }
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+}
+.cal-day {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  background: #ffffff;
+  padding: 10px;
+  min-height: 130px;
+  min-width: 0;
+}
+.cal-day.is-today { border-color: var(--brand); background: var(--brand-tint); }
+.cal-date { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 8px; }
+.cal-day.is-today .cal-date { color: var(--brand); }
+.cal-item {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 7px 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.cal-item-time { font-weight: 700; color: var(--ink); }
+.cal-item-title { color: var(--ink); margin: 2px 0 4px; word-break: break-word; }
+.cal-item-meta { font-size: 12px; color: var(--muted); }
+
+.badge {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid currentColor;
+  background: #ffffff;
+  white-space: nowrap;
+}
+.st-draft { color: var(--muted); }
+.st-pending { color: var(--accent); }
+.st-scheduled { color: var(--brand); }
+.st-published { color: var(--ok); }
+.st-failed { color: var(--danger); }
+
+.post-list { display: grid; gap: 12px; }
+.post-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  background: #ffffff;
+  padding: 14px 16px;
+}
+.post-card-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.post-card-title { font-weight: 700; font-size: 16px; color: var(--ink); }
+.post-card-meta {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.post-card-body {
+  font-size: 14px;
+  color: var(--ink);
+  margin: 0 0 10px;
+  max-width: 40em;
+  white-space: pre-wrap;
+}
+.reject-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+details.opt-box {
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+details.opt-box summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--brand);
+}
+
+footer {
+  border-top: 1px solid var(--line);
+  background: var(--card);
+  font-size: 13px;
+  color: var(--muted);
+}
+.ft-inner {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hidden { display: none !important; }
+
+@media (max-width: 860px) {
+  .compose-grid { grid-template-columns: 1fr; }
+  .preview-box { position: static; }
+  .cal-grid { grid-template-columns: 1fr; }
+  .cal-day { min-height: auto; }
+}
+@media (max-width: 520px) {
+  .wrap { padding: 12px 16px; }
+  .panel { padding: 16px; }
+  .radio-group { grid-template-columns: 1fr; }
+  .time-row { grid-template-columns: 1fr; }
+  .tab-btn { flex: 1 1 auto; justify-content: center; padding: 9px 10px; font-size: 14px; }
+  .btn-row .btn { width: 100%; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到主要內容</a>
+
+<div class="draft-banner" role="region" aria-label="草圖預覽控制列">
+  <div class="draft-banner-inner">
+    <span>W1 開源互動草圖（範例假資料，未連線正式發文）</span>
+    <div class="toolbar-group" aria-label="切換預覽身分">
+      <span>身分：</span>
+      <button type="button" class="role-btn" data-role="editor" aria-pressed="true">編輯（例行自核）</button>
+      <button type="button" class="role-btn" data-role="approver" aria-pressed="false">核可人（全部核可）</button>
+      <button type="button" class="role-btn" data-role="viewer" aria-pressed="false">唯讀成員</button>
+    </div>
+    <div class="toolbar-group" aria-label="切換外部主題設定預覽">
+      <span>主題範本：</span>
+      <button type="button" class="role-btn" data-theme="default" aria-pressed="true">預設藍</button>
+      <button type="button" class="role-btn" data-theme="warm" aria-pressed="false">暖棕系</button>
+    </div>
+  </div>
+</div>
+
+<header>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true" id="brand-mark">EX</span>
+        <div>
+          <h1 id="app-title">社群排程與核可</h1>
+          <p class="subtitle" id="app-subtitle">Example Community Organization ・ FB／IG 多粉專管理</p>
+        </div>
+      </div>
+      <div class="user-pill">目前登入：<strong id="current-role-label">社群編輯（可建立、例行自核）</strong></div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="功能分頁">
+      <button type="button" class="tab-btn" role="tab" id="tab-compose" aria-selected="true" aria-controls="view-compose">寫新貼文</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-calendar" aria-selected="false" aria-controls="view-calendar">發文日曆 <span class="tab-count" id="cnt-cal">4</span></button>
+      <button type="button" class="tab-btn" role="tab" id="tab-approval" aria-selected="false" aria-controls="view-approval">待核可與紀錄 <span class="tab-count" id="cnt-pending">2</span></button>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <div id="feedback-box" class="alert hidden" role="status" aria-live="polite"></div>
+
+  <section id="view-compose" role="tabpanel" aria-labelledby="tab-compose">
+    <div class="compose-grid">
+      <form id="post-form" class="panel" novalidate>
+        <h2>建立或排程貼文</h2>
+        <p class="hint">寫好文案、選粉專與排程時間即可送出。僅發 FB 可不附圖；勾選 IG 時須附一張圖片（後端自動轉存 `.jpg` 至外部物件儲存）。</p>
+
+        <div id="readonly-notice" class="alert alert-info hidden">
+          目前為唯讀成員身分，僅可檢視日曆與紀錄；如需建立或核可貼文，請切換上方預覽身分。
+        </div>
+
+        <fieldset class="field">
+          <legend class="lbl">發布粉專與平台（來源：channels.json） <span class="req">*</span></legend>
+          <div class="channel-list" id="channel-list">
+            <div class="channel-row">
+              <div class="channel-info">
+                <div class="channel-name">主粉絲專頁（範例）</div>
+                <div class="channel-note">IG：@example_org ・ 支援 FB 與 IG 同步排程</div>
+              </div>
+              <div class="channel-checks">
+                <label class="chk-pill is-checked"><input type="checkbox" name="target" value="main:fb" checked> FB</label>
+                <label class="chk-pill is-checked"><input type="checkbox" name="target" value="main:ig" checked> IG</label>
+              </div>
+            </div>
+
+            <div class="channel-row">
+              <div class="channel-info">
+                <div class="channel-name">代禱專頁（範例）</div>
+                <div class="channel-note">IG：@example_prayer ・ 若另有自動排程，請避開重疊時段</div>
+              </div>
+              <div class="channel-checks">
+                <label class="chk-pill"><input type="checkbox" name="target" value="prayer:fb"> FB</label>
+                <label class="chk-pill"><input type="checkbox" name="target" value="prayer:ig"> IG</label>
+              </div>
+            </div>
+
+            <div class="channel-row">
+              <div class="channel-info">
+                <div class="channel-name">活動消息快報（範例）</div>
+                <div class="channel-note">設定檔未啟用 IG，僅開放 FB</div>
+              </div>
+              <div class="channel-checks">
+                <label class="chk-pill"><input type="checkbox" name="target" value="events:fb"> FB</label>
+                <span class="chk-pill is-disabled" aria-disabled="true">無 IG</span>
+              </div>
+            </div>
+
+            <div class="channel-row">
+              <div class="channel-info">
+                <div class="channel-name">讀經與資源網（範例）</div>
+                <div class="channel-note">設定檔未啟用 IG，僅開放 FB</div>
+              </div>
+              <div class="channel-checks">
+                <label class="chk-pill"><input type="checkbox" name="target" value="study:fb"> FB</label>
+                <span class="chk-pill is-disabled" aria-disabled="true">無 IG</span>
+              </div>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend class="lbl">核可方式 <span class="req">*</span></legend>
+          <div class="radio-group">
+            <label class="radio-card is-selected" id="card-routine">
+              <input type="radio" name="is_routine" value="1" checked>
+              <span>
+                <strong>例行貼文（編輯自核）</strong>
+                <span>核可後直接進入排程並留存自核稽核紀錄</span>
+              </span>
+            </label>
+            <label class="radio-card" id="card-nonroutine">
+              <input type="radio" name="is_routine" value="0">
+              <span>
+                <strong>非例行貼文（送主管核可）</strong>
+                <span>重要公告或合作訊息，核可後才排程發布</span>
+              </span>
+            </label>
+          </div>
+          <div id="routine-cat-wrap" style="margin-top:10px">
+            <label class="lbl" for="routine-cat">例行類別（來源：roles.json）</label>
+            <select id="routine-cat" name="routine_category">
+              <option value="event_digest">活動消息整理</option>
+              <option value="reading_group">線上讀書會</option>
+              <option value="prayer_share">代禱與經文分享</option>
+              <option value="other_routine">其他例行貼文</option>
+            </select>
+          </div>
+        </fieldset>
+
+        <div class="field">
+          <label class="lbl" for="post-title">日曆顯示標題（內部辨識用） <span class="req">*</span></label>
+          <input type="text" id="post-title" name="title" maxlength="60" value="本週線上讀書會預告" placeholder="例如：十二月代禱信發布">
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="post-body">貼文文案 <span class="req">*</span></label>
+          <textarea id="post-body" name="body" placeholder="請輸入貼文內容，段落間留空行方便手機閱讀。">本週四晚上 8 點，線上讀書會邀請大家一起交流分享。
+
+歡迎轉發給朋友一起上線參與！
+
+報名與詳情請見下方連結。</textarea>
+          <div class="field-meta">
+            <span id="char-count">目前 54 字（IG 上限 2,200 字）</span>
+            <span>送出前自動保留段落空行</span>
+          </div>
+
+          <details class="opt-box">
+            <summary>展開：另外填寫 IG 專用文案（選填）</summary>
+            <p class="hint" style="margin:8px 0">若 IG 需要精簡連結或補充標籤可填寫於此；留空則與主文案相同。</p>
+            <textarea id="ig-body" name="ig_body_override" style="min-height:90px" placeholder="選填：留空代表與上方主文案相同"></textarea>
+          </details>
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="post-link">附加連結（選填，僅 FB 使用）</label>
+          <input type="url" id="post-link" name="link_url" value="https://example.org/events" placeholder="https://example.org/...">
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="post-image">貼文圖片 <span id="img-req-mark" class="req">*（已勾選 IG 必填）</span></label>
+          <div class="upload-box">
+            <div class="upload-actions">
+              <input type="file" id="post-image" accept="image/jpeg,image/png,image/webp" style="max-width:100%">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-sample-img">套用示意圖</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-img">移除圖片</button>
+            </div>
+            <div class="upload-preview" id="upload-preview">
+              <div class="upload-thumb" id="upload-thumb">1080×1080</div>
+              <div>
+                <div style="font-weight:700;font-size:14px" id="upload-name">示意圖：sample-post-cover.jpg</div>
+                <div style="font-size:13px;color:var(--muted)">正式環境將轉存乾淨 .jpg 並上傳至設定之公開媒體貯體</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="sched-date">預定發布時間 <span class="req">*</span></label>
+          <div class="time-row">
+            <input type="date" id="sched-date" value="2026-12-10">
+            <input type="time" id="sched-time" value="19:00" step="300">
+          </div>
+          <div class="quick-times" aria-label="常用發布時段">
+            <button type="button" class="chip-btn" data-time="09:00">早上 09:00</button>
+            <button type="button" class="chip-btn" data-time="12:00">中午 12:00</button>
+            <button type="button" class="chip-btn" data-time="19:00">晚上 19:00</button>
+            <button type="button" class="chip-btn" data-time="21:00">晚上 21:00</button>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button type="submit" class="btn btn-primary" id="btn-submit-main">例行貼文直接核可並排程</button>
+          <button type="button" class="btn btn-secondary" id="btn-save-draft">儲存草稿</button>
+        </div>
+      </form>
+
+      <aside class="preview-box" aria-label="手機貼文預覽">
+        <h3>手機發文預覽</h3>
+        <p class="hint" style="margin-bottom:8px">確認換行與圖片比例，避免手機上文字擠在一起。</p>
+        <div class="phone-frame">
+          <div class="phone-hd">
+            <span class="phone-avatar" aria-hidden="true" id="pv-avatar">EX</span>
+            <div>
+              <div class="phone-page" id="pv-pages">主粉絲專頁 FB・主粉絲專頁 IG</div>
+              <div class="phone-time" id="pv-time">預計 2026-12-10 19:00 發布</div>
+            </div>
+          </div>
+          <div class="phone-body" id="pv-body"></div>
+          <div class="phone-img" id="pv-img">示意圖：1080×1080 JPG</div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <section id="view-calendar" class="panel hidden" role="tabpanel" aria-labelledby="tab-calendar">
+    <div class="cal-toolbar">
+      <div>
+        <h2>發文日曆（範例週）</h2>
+        <p class="hint" style="margin:0">電腦版顯示一週七欄，手機自動改為逐日卡片清單，無橫向捲軸。</p>
+      </div>
+      <div class="seg" role="group" aria-label="日曆檢視切換">
+        <button type="button" id="cal-mode-week" aria-pressed="true">週檢視</button>
+        <button type="button" id="cal-mode-list" aria-pressed="false">全部清單</button>
+      </div>
+    </div>
+    <div id="calendar-container"></div>
+  </section>
+
+  <section id="view-approval" class="panel hidden" role="tabpanel" aria-labelledby="tab-approval">
+    <h2>待核可與稽核紀錄</h2>
+    <p class="hint">非例行貼文由主管核可人審核；例行自核貼文亦完整保存紀錄，方便定期檢視。</p>
+
+    <div class="filter-row" role="group" aria-label="篩選貼文狀態">
+      <button type="button" class="chip-btn" data-filter="pending" style="border-color:var(--brand);color:var(--brand);font-weight:700">待核可</button>
+      <button type="button" class="chip-btn" data-filter="self">編輯自核清單</button>
+      <button type="button" class="chip-btn" data-filter="all">全部貼文與狀態</button>
+    </div>
+
+    <div id="approval-list" class="post-list"></div>
+  </section>
+</main>
+
+<footer>
+  <div class="ft-inner">
+    <span id="ft-copy">© 2026 Example Community Organization</span>
+    <span>Social Scheduler v0.1.0 ・ MIT License</span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var THEMES = {
+    default: {
+      brand: '#1d5fa7',
+      brandHover: '#154982',
+      brandTint: '#eef4fb',
+      mark: 'EX',
+      subtitle: 'Example Community Organization ・ FB／IG 多粉專管理',
+      copy: '© 2026 Example Community Organization'
+    },
+    warm: {
+      brand: '#8a4a32',
+      brandHover: '#6e3a27',
+      brandTint: '#fbf1ed',
+      mark: 'CH',
+      subtitle: 'Grace Fellowship Demo ・ 主題透過 site.json 外部切換',
+      copy: '© 2026 Grace Fellowship Demo'
+    }
+  };
+
+  var state = {
+    role: 'editor',
+    tab: 'compose',
+    calMode: 'week',
+    filter: 'pending',
+    hasImage: true,
+    imageName: '示意圖：sample-post-cover.jpg',
+    imageDataUrl: '',
+    posts: [
+      {
+        id: 101,
+        title: '十二月電子報與年度感恩分享',
+        body: '感謝大家這一年的同行，十二月電子報已發布，歡迎閱讀與轉分享。',
+        targets: ['主粉專 FB', '主粉專 IG'],
+        isRoutine: false,
+        status: 'pending_approval',
+        scheduledAt: '2026-12-09 19:00',
+        day: '2026-12-09',
+        createdBy: '社群編輯',
+        approvedBy: '',
+        approvalType: '',
+        rejectedReason: ''
+      },
+      {
+        id: 102,
+        title: '本週社區活動消息精選',
+        body: '本週各地社區活動與音樂會資訊已整理完成，歡迎查看！',
+        targets: ['活動快報 FB'],
+        isRoutine: true,
+        status: 'scheduled',
+        scheduledAt: '2026-12-09 12:00',
+        day: '2026-12-09',
+        createdBy: '社群編輯',
+        approvedBy: '社群編輯',
+        approvalType: 'self_routine',
+        rejectedReason: ''
+      },
+      {
+        id: 103,
+        title: '每週閱讀金句分享',
+        body: '願美好的話語成為我們每天生活的力量與提醒。',
+        targets: ['資源網 FB'],
+        isRoutine: true,
+        status: 'published',
+        scheduledAt: '2026-12-08 09:00',
+        day: '2026-12-08',
+        createdBy: '社群編輯',
+        approvedBy: '社群編輯',
+        approvalType: 'self_routine',
+        rejectedReason: ''
+      },
+      {
+        id: 104,
+        title: '年度服務滿意度問卷邀請',
+        body: '誠摯邀請大家花 3 分鐘填寫回饋，幫助我們規劃明年的服務內容。',
+        targets: ['主粉專 FB', '主粉專 IG', '資源網 FB'],
+        isRoutine: false,
+        status: 'pending_approval',
+        scheduledAt: '2026-12-11 21:00',
+        day: '2026-12-11',
+        createdBy: '社群編輯',
+        approvedBy: '',
+        approvalType: '',
+        rejectedReason: ''
+      }
+    ]
+  };
+
+  var TARGET_LABELS = {
+    'main:fb': '主粉專 FB',
+    'main:ig': '主粉專 IG',
+    'prayer:fb': '代禱專頁 FB',
+    'prayer:ig': '代禱專頁 IG',
+    'events:fb': '活動快報 FB',
+    'study:fb': '資源網 FB'
+  };
+
+  var STATUS_META = {
+    draft: { label: '草稿', cls: 'st-draft' },
+    pending_approval: { label: '待核可', cls: 'st-pending' },
+    scheduled: { label: '已核可排程', cls: 'st-scheduled' },
+    published: { label: '已發布', cls: 'st-published' },
+    failed: { label: '發布失敗', cls: 'st-failed' }
+  };
+
+  var ROLE_LABELS = {
+    editor: '社群編輯（可建立、例行自核）',
+    approver: '主管核可人（全部核可）',
+    viewer: '唯讀成員（僅檢視）'
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function showFeedback(kind, text) {
+    var box = el('feedback-box');
+    box.className = 'alert alert-' + kind;
+    box.textContent = text;
+    box.classList.remove('hidden');
+  }
+
+  function clearFeedback() { el('feedback-box').classList.add('hidden'); }
+
+  function selectedTargets() {
+    return Array.prototype.slice.call(document.querySelectorAll('input[name="target"]:checked')).map(function (i) {
+      return i.value;
+    });
+  }
+
+  function hasIgSelected() {
+    return selectedTargets().some(function (v) { return v.endsWith(':ig'); });
+  }
+
+  function isRoutineSelected() {
+    var r = document.querySelector('input[name="is_routine"]:checked');
+    return r ? r.value === '1' : true;
+  }
+
+  function applyTheme(key) {
+    var t = THEMES[key] || THEMES.default;
+    var root = document.documentElement.style;
+    root.setProperty('--brand', t.brand);
+    root.setProperty('--brand-hover', t.brandHover);
+    root.setProperty('--brand-tint', t.brandTint);
+    el('brand-mark').textContent = t.mark;
+    el('pv-avatar').textContent = t.mark;
+    el('app-subtitle').textContent = t.subtitle;
+    el('ft-copy').textContent = t.copy;
+  }
+
+  function updateComposeUI() {
+    document.querySelectorAll('.chk-pill input[name="target"]').forEach(function (inp) {
+      inp.parentElement.classList.toggle('is-checked', inp.checked);
+    });
+    var routine = isRoutineSelected();
+    el('card-routine').classList.toggle('is-selected', routine);
+    el('card-nonroutine').classList.toggle('is-selected', !routine);
+    el('routine-cat-wrap').classList.toggle('hidden', !routine);
+
+    var igReq = hasIgSelected();
+    el('img-req-mark').textContent = igReq ? '*（已勾選 IG 必填）' : '（選填，僅發 FB 可不附圖）';
+    el('img-req-mark').className = igReq ? 'req' : '';
+
+    var body = el('post-body').value;
+    el('char-count').textContent = '目前 ' + body.length + ' 字（IG 上限 2,200 字）';
+    el('pv-body').textContent = body || '（尚未輸入貼文文案）';
+
+    var tgs = selectedTargets().map(function (k) { return TARGET_LABELS[k] || k; });
+    el('pv-pages').textContent = tgs.length ? tgs.join('・') : '尚未選擇粉專';
+    el('pv-time').textContent = '預計 ' + (el('sched-date').value || '未定日期') + ' ' + (el('sched-time').value || '--:--') + ' 發布';
+
+    var pvImg = el('pv-img');
+    if (!state.hasImage) {
+      pvImg.className = 'phone-img';
+      pvImg.textContent = '未附圖片（純文字僅支援 FB）';
+      el('upload-preview').classList.add('hidden');
+    } else {
+      el('upload-preview').classList.remove('hidden');
+      el('upload-name').textContent = state.imageName;
+      if (state.imageDataUrl) {
+        pvImg.className = 'phone-img has-img';
+        pvImg.innerHTML = '';
+        var im = document.createElement('img');
+        im.src = state.imageDataUrl;
+        im.alt = '貼文預覽圖片';
+        pvImg.appendChild(im);
+        el('upload-thumb').innerHTML = '';
+        var th = document.createElement('img');
+        th.src = state.imageDataUrl;
+        th.alt = '';
+        el('upload-thumb').appendChild(th);
+      } else {
+        pvImg.className = 'phone-img';
+        pvImg.textContent = state.imageName + '（1080×1080 JPG）';
+        el('upload-thumb').textContent = '1080×1080';
+      }
+    }
+
+    var readonly = state.role === 'viewer';
+    el('readonly-notice').classList.toggle('hidden', !readonly);
+    el('btn-submit-main').disabled = readonly;
+    el('btn-save-draft').disabled = readonly;
+
+    if (state.role === 'approver') {
+      el('btn-submit-main').textContent = '直接核可並排程';
+    } else if (routine) {
+      el('btn-submit-main').textContent = '例行貼文直接核可並排程';
+    } else {
+      el('btn-submit-main').textContent = '送交主管核可';
+    }
+  }
+
+  function updateBadges() {
+    el('cnt-cal').textContent = String(state.posts.length);
+    var pending = state.posts.filter(function (p) { return p.status === 'pending_approval'; }).length;
+    el('cnt-pending').textContent = String(pending);
+  }
+
+  function renderCalendar() {
+    var box = el('calendar-container');
+    box.innerHTML = '';
+    if (state.calMode === 'list') {
+      var list = document.createElement('div');
+      list.className = 'post-list';
+      state.posts.slice().sort(function (a, b) { return a.scheduledAt.localeCompare(b.scheduledAt); }).forEach(function (p) {
+        var meta = STATUS_META[p.status] || { label: p.status, cls: 'st-draft' };
+        var card = document.createElement('article');
+        card.className = 'post-card';
+        card.innerHTML =
+          '<div class="post-card-hd">' +
+            '<span class="post-card-title"></span>' +
+            '<span class="badge ' + meta.cls + '">' + meta.label + '</span>' +
+          '</div>' +
+          '<div class="post-card-meta"><span>時間：' + p.scheduledAt + '</span><span>粉專：' + p.targets.join('、') + '</span><span>建立：' + p.createdBy + '</span></div>';
+        card.querySelector('.post-card-title').textContent = p.title;
+        list.appendChild(card);
+      });
+      box.appendChild(list);
+      return;
+    }
+
+    var days = [
+      { key: '2026-12-07', label: '12/07（一）' },
+      { key: '2026-12-08', label: '12/08（二）今天', today: true },
+      { key: '2026-12-09', label: '12/09（三）' },
+      { key: '2026-12-10', label: '12/10（四）' },
+      { key: '2026-12-11', label: '12/11（五）' },
+      { key: '2026-12-12', label: '12/12（六）' },
+      { key: '2026-12-13', label: '12/13（日）' }
+    ];
+    var grid = document.createElement('div');
+    grid.className = 'cal-grid';
+    days.forEach(function (d) {
+      var col = document.createElement('div');
+      col.className = 'cal-day' + (d.today ? ' is-today' : '');
+      var hd = document.createElement('div');
+      hd.className = 'cal-date';
+      hd.textContent = d.label;
+      col.appendChild(hd);
+      var dayPosts = state.posts.filter(function (p) { return p.day === d.key; });
+      if (!dayPosts.length) {
+        var empty = document.createElement('div');
+        empty.className = 'cal-item-meta';
+        empty.textContent = '無排程貼文';
+        col.appendChild(empty);
+      } else {
+        dayPosts.forEach(function (p) {
+          var meta = STATUS_META[p.status] || { label: p.status, cls: 'st-draft' };
+          var it = document.createElement('div');
+          it.className = 'cal-item';
+          var tm = p.scheduledAt.split(' ')[1] || '';
+          it.innerHTML =
+            '<div class="cal-item-time">' + tm + ' <span class="badge ' + meta.cls + '">' + meta.label + '</span></div>' +
+            '<div class="cal-item-title"></div>' +
+            '<div class="cal-item-meta"></div>';
+          it.querySelector('.cal-item-title').textContent = p.title;
+          it.querySelector('.cal-item-meta').textContent = p.targets.join('・');
+          col.appendChild(it);
+        });
+      }
+      grid.appendChild(col);
+    });
+    box.appendChild(grid);
+  }
+
+  function renderApproval() {
+    var list = el('approval-list');
+    list.innerHTML = '';
+    var items = state.posts.filter(function (p) {
+      if (state.filter === 'pending') return p.status === 'pending_approval';
+      if (state.filter === 'self') return p.approvalType === 'self_routine';
+      return true;
+    });
+
+    if (!items.length) {
+      var msg = document.createElement('div');
+      msg.className = 'alert alert-info';
+      msg.textContent = state.filter === 'pending' ? '目前沒有待核可貼文。' : '目前此篩選條件下無紀錄。';
+      list.appendChild(msg);
+      return;
+    }
+
+    items.forEach(function (p) {
+      var meta = STATUS_META[p.status] || { label: p.status, cls: 'st-draft' };
+      var card = document.createElement('article');
+      card.className = 'post-card';
+
+      var hd = document.createElement('div');
+      hd.className = 'post-card-hd';
+      var ttl = document.createElement('span');
+      ttl.className = 'post-card-title';
+      ttl.textContent = p.title;
+      var bd = document.createElement('span');
+      bd.className = 'badge ' + meta.cls;
+      bd.textContent = meta.label;
+      hd.appendChild(ttl);
+      hd.appendChild(bd);
+      card.appendChild(hd);
+
+      var info = document.createElement('div');
+      info.className = 'post-card-meta';
+      var typeTxt = p.isRoutine ? '例行貼文' : '非例行貼文';
+      var appTxt = p.approvedBy ? ('核可：' + p.approvedBy + (p.approvalType === 'self_routine' ? '（例行自核）' : '（主管核可）')) : '尚未核可';
+      info.innerHTML =
+        '<span>預定：' + p.scheduledAt + '</span>' +
+        '<span>粉專：' + p.targets.join('、') + '</span>' +
+        '<span>類別：' + typeTxt + '</span>' +
+        '<span>' + appTxt + '</span>';
+      card.appendChild(info);
+
+      var body = document.createElement('p');
+      body.className = 'post-card-body';
+      body.textContent = p.body;
+      card.appendChild(body);
+
+      if (p.rejectedReason) {
+        var warn = document.createElement('div');
+        warn.className = 'alert alert-danger';
+        warn.style.marginBottom = '10px';
+        warn.textContent = p.rejectedReason;
+        card.appendChild(warn);
+      }
+
+      if (p.status === 'pending_approval') {
+        if (state.role === 'approver') {
+          var actions = document.createElement('div');
+          actions.style.display = 'flex';
+          actions.style.flexWrap = 'wrap';
+          actions.style.gap = '8px';
+
+          var btnOk = document.createElement('button');
+          btnOk.type = 'button';
+          btnOk.className = 'btn btn-ok btn-sm';
+          btnOk.textContent = '核可排程';
+          btnOk.addEventListener('click', function () {
+            p.status = 'scheduled';
+            p.approvedBy = '主管核可人';
+            p.approvalType = 'approver';
+            p.rejectedReason = '';
+            showFeedback('ok', '已核可「' + p.title + '」，排入 ' + p.scheduledAt + ' 發布。');
+            refreshAll();
+          });
+
+          var btnRej = document.createElement('button');
+          btnRej.type = 'button';
+          btnRej.className = 'btn btn-danger btn-sm';
+          btnRej.textContent = '退回修改';
+          btnRej.addEventListener('click', function () {
+            card.querySelector('.reject-box').classList.toggle('hidden');
+          });
+
+          actions.appendChild(btnOk);
+          actions.appendChild(btnRej);
+          card.appendChild(actions);
+
+          var rbox = document.createElement('div');
+          rbox.className = 'reject-box hidden';
+          var rInput = document.createElement('input');
+          rInput.type = 'text';
+          rInput.placeholder = '請填寫退回原因（必填）';
+          var rConfirm = document.createElement('button');
+          rConfirm.type = 'button';
+          rConfirm.className = 'btn btn-danger btn-sm';
+          rConfirm.style.marginTop = '8px';
+          rConfirm.textContent = '確認退回草稿';
+          rConfirm.addEventListener('click', function () {
+            var reason = rInput.value.trim();
+            if (!reason) {
+              showFeedback('danger', '退回貼文時請先填寫原因。');
+              return;
+            }
+            p.status = 'draft';
+            p.rejectedReason = '退回原因：' + reason;
+            showFeedback('info', '已退回「' + p.title + '」為草稿。');
+            refreshAll();
+          });
+          rbox.appendChild(rInput);
+          rbox.appendChild(rConfirm);
+          card.appendChild(rbox);
+        } else {
+          var waitNote = document.createElement('div');
+          waitNote.style.fontSize = '13px';
+          waitNote.style.color = 'var(--muted)';
+          waitNote.textContent = '等待核可人審核（切換上方身分至「核可人」可模擬核可操作）。';
+          card.appendChild(waitNote);
+        }
+      }
+
+      list.appendChild(card);
+    });
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    ['compose', 'calendar', 'approval'].forEach(function (name) {
+      var active = name === tab;
+      el('tab-' + name).setAttribute('aria-selected', active ? 'true' : 'false');
+      el('view-' + name).classList.toggle('hidden', !active);
+    });
+    clearFeedback();
+    if (tab === 'calendar') renderCalendar();
+    if (tab === 'approval') renderApproval();
+  }
+
+  function refreshAll() {
+    updateBadges();
+    updateComposeUI();
+    if (state.tab === 'calendar') renderCalendar();
+    if (state.tab === 'approval') renderApproval();
+  }
+
+  document.querySelectorAll('[data-role]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      state.role = btn.getAttribute('data-role');
+      document.querySelectorAll('[data-role]').forEach(function (b) {
+        b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+      });
+      el('current-role-label').textContent = ROLE_LABELS[state.role];
+      clearFeedback();
+      refreshAll();
+    });
+  });
+
+  document.querySelectorAll('[data-theme]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var k = btn.getAttribute('data-theme');
+      document.querySelectorAll('[data-theme]').forEach(function (b) {
+        b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+      });
+      applyTheme(k);
+    });
+  });
+
+  ['compose', 'calendar', 'approval'].forEach(function (name) {
+    el('tab-' + name).addEventListener('click', function () { switchTab(name); });
+  });
+
+  document.querySelectorAll('input[name="target"], input[name="is_routine"]').forEach(function (inp) {
+    inp.addEventListener('change', updateComposeUI);
+  });
+  ['post-title', 'post-body', 'sched-date', 'sched-time'].forEach(function (id) {
+    el(id).addEventListener('input', updateComposeUI);
+  });
+
+  document.querySelectorAll('.quick-times .chip-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      el('sched-time').value = btn.getAttribute('data-time');
+      updateComposeUI();
+    });
+  });
+
+  el('post-image').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) return;
+    state.hasImage = true;
+    state.imageName = f.name + '（送出後轉 .jpg 上傳）';
+    var reader = new FileReader();
+    reader.onload = function (ev) {
+      state.imageDataUrl = String(ev.target.result || '');
+      updateComposeUI();
+    };
+    reader.readAsDataURL(f);
+  });
+
+  el('btn-sample-img').addEventListener('click', function () {
+    state.hasImage = true;
+    state.imageName = '示意圖：sample-post-cover.jpg';
+    state.imageDataUrl = '';
+    el('post-image').value = '';
+    updateComposeUI();
+  });
+
+  el('btn-clear-img').addEventListener('click', function () {
+    state.hasImage = false;
+    state.imageName = '';
+    state.imageDataUrl = '';
+    el('post-image').value = '';
+    updateComposeUI();
+  });
+
+  function savePost(asDraft) {
+    if (state.role === 'viewer') return;
+    var tgs = selectedTargets();
+    var title = el('post-title').value.trim();
+    var body = el('post-body').value.trim();
+    var dt = el('sched-date').value;
+    var tm = el('sched-time').value;
+
+    if (!tgs.length) {
+      showFeedback('danger', '請至少勾選一個發布粉專與平台。');
+      return;
+    }
+    if (!title || !body) {
+      showFeedback('danger', '請填寫「日曆顯示標題」與「貼文文案」。');
+      return;
+    }
+    if (!asDraft && hasIgSelected() && !state.hasImage) {
+      showFeedback('danger', 'Instagram 不支援純文字貼文：已勾選 IG，請先上傳一張圖片再送出。');
+      return;
+    }
+    if (!dt || !tm) {
+      showFeedback('danger', '請選擇預定發布日期與時間。');
+      return;
+    }
+
+    var routine = isRoutineSelected();
+    var status = 'draft';
+    var approvedBy = '';
+    var approvalType = '';
+    if (!asDraft) {
+      if (state.role === 'approver') {
+        status = 'scheduled';
+        approvedBy = '主管核可人';
+        approvalType = 'approver';
+      } else if (routine) {
+        status = 'scheduled';
+        approvedBy = '社群編輯';
+        approvalType = 'self_routine';
+      } else {
+        status = 'pending_approval';
+      }
+    }
+
+    state.posts.unshift({
+      id: Date.now(),
+      title: title,
+      body: body,
+      targets: tgs.map(function (k) { return TARGET_LABELS[k] || k; }),
+      isRoutine: routine,
+      status: status,
+      scheduledAt: dt + ' ' + tm,
+      day: dt,
+      createdBy: state.role === 'approver' ? '主管核可人' : '社群編輯',
+      approvedBy: approvedBy,
+      approvalType: approvalType,
+      rejectedReason: ''
+    });
+
+    if (asDraft) {
+      showFeedback('info', '已將「' + title + '」存為草稿（草圖模擬，未實際發送）。');
+    } else if (status === 'pending_approval') {
+      showFeedback('ok', '已將「' + title + '」送交核可（可切換至「待核可與紀錄」檢視）。');
+    } else {
+      showFeedback('ok', '已核可並排入 ' + dt + ' ' + tm + '（可切換至「發文日曆」檢視）。');
+    }
+    refreshAll();
+  }
+
+  el('post-form').addEventListener('submit', function (e) { e.preventDefault(); savePost(false); });
+  el('btn-save-draft').addEventListener('click', function () { savePost(true); });
+
+  el('cal-mode-week').addEventListener('click', function () {
+    state.calMode = 'week';
+    el('cal-mode-week').setAttribute('aria-pressed', 'true');
+    el('cal-mode-list').setAttribute('aria-pressed', 'false');
+    renderCalendar();
+  });
+  el('cal-mode-list').addEventListener('click', function () {
+    state.calMode = 'list';
+    el('cal-mode-week').setAttribute('aria-pressed', 'false');
+    el('cal-mode-list').setAttribute('aria-pressed', 'true');
+    renderCalendar();
+  });
+
+  document.querySelectorAll('[data-filter]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      state.filter = btn.getAttribute('data-filter');
+      document.querySelectorAll('[data-filter]').forEach(function (b) {
+        var on = b === btn;
+        b.style.borderColor = on ? 'var(--brand)' : '';
+        b.style.color = on ? 'var(--brand)' : '';
+        b.style.fontWeight = on ? '700' : '';
+      });
+      renderApproval();
+    });
+  });
+
+  refreshAll();
+})();
+</script>
+</body>
+</html>

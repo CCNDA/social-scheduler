@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "channels": [
+    {
+      "key": "main",
+      "name": "主粉絲專頁（範例）",
+      "fb_page_id": "000000000000001",
+      "fb_enabled": true,
+      "ig_enabled": true,
+      "ig_business_id": "000000000000101",
+      "ig_username": "example_org",
+      "note": "支援 FB 與 IG 同步排程"
+    },
+    {
+      "key": "prayer",
+      "name": "代禱專頁（範例）",
+      "fb_page_id": "000000000000002",
+      "fb_enabled": true,
+      "ig_enabled": true,
+      "ig_business_id": "000000000000102",
+      "ig_username": "example_prayer",
+      "note": "若另有固定排程系統，請避免與該時段重疊"
+    },
+    {
+      "key": "events",
+      "name": "活動消息快報（範例）",
+      "fb_page_id": "000000000000003",
+      "fb_enabled": true,
+      "ig_enabled": false,
+      "ig_business_id": "",
+      "ig_username": "",
+      "note": "未綁定 IG 帳號，僅開放 FB"
+    },
+    {
+      "key": "study",
+      "name": "讀經與資源網（範例）",
+      "fb_page_id": "000000000000004",
+      "fb_enabled": true,
+      "ig_enabled": false,
+      "ig_business_id": "",
+      "ig_username": "",
+      "note": "未綁定 IG 帳號，僅開放 FB"
+    }
+  ]
+}

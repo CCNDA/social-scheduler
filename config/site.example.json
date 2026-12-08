@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "org_name": "Example Community Organization",
+  "org_short_name": "Example",
+  "app_title": "社群排程與核可",
+  "app_subtitle": "FB／IG 多粉專排程管理",
+  "logo_url": "",
+  "footer_copyright": "© 2026 Example Community Organization",
+  "footer_note": "內部使用",
+  "language": "zh-Hant",
+  "timezone": "Asia/Taipei",
+  "theme": {
+    "brand": "#1d5fa7",
+    "brand_hover": "#154982",
+    "brand_tint": "#eef4fb",
+    "ink": "#313131",
+    "muted": "#4a4a4a",
+    "bg": "#f2f2f2",
+    "card": "#ffffff",
+    "line": "#d9dee5",
+    "accent": "#c05530",
+    "danger": "#b20000",
+    "ok": "#627d47",
+    "font_sans": "'Lato', 'Microsoft JhengHei', 'PingFang TC', sans-serif"
+  },
+  "quick_publish_times": ["09:00", "12:00", "19:00", "21:00"]
+}

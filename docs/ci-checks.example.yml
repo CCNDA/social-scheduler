@@ -1,0 +1,29 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+      - name: Run tools/check.sh
+        run: bash tools/check.sh
+      - name: Python syntax check
+        run: git ls-files -z '*.py' | xargs -0 -r python3 -m py_compile
+      - name: JSON parse check
+        run: |
+          git ls-files -z '*.json' | xargs -0 -r -n1 python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))'
+      - name: Secret scan (gitleaks)
+        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.21.2 dir /repo --redact --no-banner

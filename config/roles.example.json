@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "approver_display_name": "主管核可人",
+  "editor_display_name": "社群編輯",
+  "allow_editor_routine_self_approve": true,
+  "roles": {
+    "approvers": [
+      "approver@example.org"
+    ],
+    "editors": [
+      "editor@example.org"
+    ]
+  },
+  "default_authenticated_role": "viewer",
+  "service_token_policy": "deny_write_and_approve",
+  "routine_categories": [
+    { "key": "event_digest", "label": "活動消息整理" },
+    { "key": "reading_group", "label": "線上讀書會" },
+    { "key": "prayer_share", "label": "代禱與經文分享" },
+    { "key": "other_routine", "label": "其他例行貼文" }
+  ]
+}

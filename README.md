@@ -1,0 +1,53 @@
+# Social Scheduler
+
+輕量、可自架、開源的多粉專社群排程與核可平台（專為教會與非營利組織設計）。
+
+- **授權**：MIT License（見 [LICENSE](LICENSE)）
+- **目前版本**：見 [VERSION](VERSION) 與 [CHANGELOG.md](CHANGELOG.md)
+- **核心設計原則**：**開源核心程式與組織設定完全分離**。品牌視覺（Logo、站名、配色 CSS 變數）、粉專清單、角色權限與 API 金鑰全數透過外部設定檔注入，升級主程式不覆蓋任何組織客製設定。
+
+---
+
+## 第一階段功能範圍
+
+1. **貼文編輯與手機預覽**：文案撰寫、段落空行正規化、圖片上傳（轉存 `.jpg` 至 S3／R2 相容貯體）、多粉專與 FB／IG 平台勾選、常用排程時間。
+2. **發文日曆**：週檢視與清單檢視，手機 390px 單欄無橫向捲軸。
+3. **分級核可與稽核紀錄**：支援「例行貼文由編輯自核」與「非例行貼文送核可人審核（含退回填原因）」，所有狀態異動寫入不可變稽核表。
+4. **原生 Meta Graph API 排程發布**：背景排程器直接呼叫 Meta Graph API（不依賴第三方社群排程 SaaS），具備冪等鎖、防重複發文檢查與失敗重試。
+
+> 留言／私訊統一收件匣、成效報表與建議發文時段規劃於第二階段以後。
+
+---
+
+## 快速設定（外部設定檔分離）
+
+所有組織專屬檔案放在 `config/local/`（已由 `.gitignore` 排除，不進版控）：
+
+```bash
+cp .env.example .env
+cp config/site.example.json config/local/site.json
+cp config/channels.example.json config/local/channels.json
+cp config/roles.example.json config/local/roles.json
+```
+
+| 範本檔案 | 用途 |
+|---|---|
+| `config/site.example.json` | 組織名稱、網站標題、Logo、頁尾版權、品牌配色 CSS token（含 `schema_version`） |
+| `config/channels.example.json` | 各粉專名稱、FB Page ID、是否啟用 IG Business Account、介面備註 |
+| `config/roles.example.json` | 角色 Email 對應（`approver`／`editor`／`viewer`）、核可人顯示名稱、例行類別選項 |
+| `.env.example` | 狀態資料目錄、物件儲存（R2／S3）與背景排程器 Meta 權杖讀取路徑 |
+
+---
+
+## 架構與文件
+
+- **W1 技術規格與決策地圖**：[docs/w1-spec.md](docs/w1-spec.md)
+- **W1 互動式畫面草圖**（支援離線瀏覽與主題切換預覽）：[docs/wireframe-w1.html](docs/wireframe-w1.html)
+- **版本與發版檢查**：執行 `bash tools/check.sh`（涵蓋語法、測試、設定範本驗證與 `VERSION`／`CHANGELOG.md` 一致性）。
+
+## 安全與版控原則
+
+- 所有正式設定與金鑰嚴禁提交至公開倉庫；CI 內建 `gitleaks` 掃描。
+- Web PHP 程序僅讀取角色與儲存上傳圖片所需的最小權限，**Meta 發文權杖僅由背景排程腳本讀取**。
+- 無使用者 Email 標頭之服務權杖（Service Token）一律視為無權核可與無權寫入。
+- 所有開發走 feature branch + Pull Request，發版須同步更新 `VERSION`、`CHANGELOG.md` 並建立 annotated tag（`vX.Y.Z`）。
