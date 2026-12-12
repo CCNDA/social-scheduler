@@ -5,6 +5,15 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.2.0] - 2026-12-08 —— W2 Post Editor, Media Pipeline & Publishing Calendar
+
+- Implement standalone PHP 8.3 core modules (`lib/config.php`, `lib/html.php`, `lib/auth.php`, `lib/media.php`, `lib/store.php`, `lib/notifier.php`) with zero external framework dependencies.
+- Enforce strict `schema_version = 1` validation when loading external `site.json`, `channels.json`, and `roles.json` from `SOCIAL_CONFIG_DIR`, injecting brand theme tokens as CSS custom properties without modifying core files.
+- Implement image upload verification (JPEG/PNG/WebP, 8 MB cap), PHP GD clean `.jpg` re-encoding (stripping metadata, flattening alpha, capping max dimension at 2048px), unpredictable object keys (`social/YYYYMMDD-<12hex>.jpg`), zero-dependency AWS Signature V4 S3/R2 storage driver with local test fallback, and unreferenced orphan image cleanup.
+- Build responsive Post Editor, Mobile FB/IG Preview, Weekly 7-day / Mobile 1-column Calendar, Full List View, and Immutable Audit Log viewer (`public/index.php`, `public/api.php`, `public/media.php`, `public/assets/app.css`, `public/assets/app.js`).
+- Enforce all W1/W2 guardrails on both frontend and backend: paragraph blank-line normalization, IG mandatory `.jpg` image and 2,200-char effective copy validation, FB photo+link vs link-card hints, `ig_enabled` channel enforcement, Same-Origin + CSRF + RBAC guards, and `edit_after_approve` downgrade protection on scheduled posts.
+- Add automated PHP test suites (`tests/test_config_media.php`, `tests/test_store.php`, `tests/test_w2_http.php`) and extend `tools/check.sh` to verify PHP 8.3 `pdo_sqlite`/`gd`/`mbstring` extensions, PHP/JS syntax, and all test suites.
+
 ## [0.1.1] - 2026-12-08 —— W1 Cold-Read Round 1 Revisions
 
 - Establish `docs/w1-spec.md` as the sole authoritative technical specification for the standalone open-source architecture and add Section 8 independent repository file layout (removing all external dashboard dependencies).
