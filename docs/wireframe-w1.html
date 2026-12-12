@@ -822,6 +822,7 @@ footer {
         <div class="field">
           <label class="lbl" for="post-link">附加連結（選填，僅 FB 使用）</label>
           <input type="url" id="post-link" name="link_url" value="https://example.org/events" placeholder="https://example.org/...">
+          <div class="field-meta"><span id="link-photo-hint">已附圖片時，FB 將發布相片貼文並將連結附於文末（不產生連結預覽卡）。</span></div>
         </div>
 
         <div class="field">
@@ -900,7 +901,8 @@ footer {
 
     <div class="filter-row" role="group" aria-label="篩選貼文狀態">
       <button type="button" class="chip-btn" data-filter="pending" style="border-color:var(--brand);color:var(--brand);font-weight:700">待核可</button>
-      <button type="button" class="chip-btn" data-filter="self">編輯自核清單</button>
+      <button type="button" class="chip-btn" data-filter="self">編輯自核（self_routine）</button>
+      <button type="button" class="chip-btn" data-filter="approver">主管核可（approver）</button>
       <button type="button" class="chip-btn" data-filter="all">全部貼文與狀態</button>
     </div>
 
@@ -911,7 +913,7 @@ footer {
 <footer>
   <div class="ft-inner">
     <span id="ft-copy">© 2026 Example Community Organization</span>
-    <span>Social Scheduler v0.1.0 ・ MIT License</span>
+    <span>Social Scheduler v0.1.1 ・ MIT License</span>
   </div>
 </footer>
 
@@ -965,6 +967,7 @@ footer {
         body: '本週各地社區活動與音樂會資訊已整理完成，歡迎查看！',
         targets: ['活動快報 FB'],
         isRoutine: true,
+        routineCategory: '活動消息整理',
         status: 'scheduled',
         scheduledAt: '2026-12-09 12:00',
         day: '2026-12-09',
@@ -979,6 +982,7 @@ footer {
         body: '願美好的話語成為我們每天生活的力量與提醒。',
         targets: ['資源網 FB'],
         isRoutine: true,
+        routineCategory: '代禱與經文分享',
         status: 'published',
         scheduledAt: '2026-12-08 09:00',
         day: '2026-12-08',
@@ -1079,8 +1083,16 @@ footer {
     el('img-req-mark').className = igReq ? 'req' : '';
 
     var body = el('post-body').value;
-    el('char-count').textContent = '目前 ' + body.length + ' 字（IG 上限 2,200 字）';
+    var igOverride = el('ig-body').value;
+    var effectiveIg = igOverride.trim() ? igOverride : body;
+    var igCount = Array.from(effectiveIg).length;
+    el('char-count').textContent = '主文案 ' + Array.from(body).length + ' 字｜IG 有效文案 ' + igCount + '／2,200 字';
+    el('char-count').style.color = (igReq && igCount > 2200) ? 'var(--danger)' : '';
     el('pv-body').textContent = body || '（尚未輸入貼文文案）';
+    var hasLink = !!el('post-link').value.trim();
+    el('link-photo-hint').textContent = (hasLink && state.hasImage)
+      ? '已附圖片：FB 將發布相片貼文並自動將連結附於文末（不產生連結預覽卡）。'
+      : (hasLink ? '未附圖片：FB 將發布連結預覽卡貼文；IG 不使用此欄位。' : '選填：若附圖則自動附於 FB 文末；未附圖則發 FB 連結貼文。');
 
     var tgs = selectedTargets().map(function (k) { return TARGET_LABELS[k] || k; });
     el('pv-pages').textContent = tgs.length ? tgs.join('・') : '尚未選擇粉專';
@@ -1206,6 +1218,7 @@ footer {
     var items = state.posts.filter(function (p) {
       if (state.filter === 'pending') return p.status === 'pending_approval';
       if (state.filter === 'self') return p.approvalType === 'self_routine';
+      if (state.filter === 'approver') return p.approvalType === 'approver';
       return true;
     });
 
@@ -1236,7 +1249,7 @@ footer {
 
       var info = document.createElement('div');
       info.className = 'post-card-meta';
-      var typeTxt = p.isRoutine ? '例行貼文' : '非例行貼文';
+      var typeTxt = p.isRoutine ? ('例行貼文' + (p.routineCategory ? '（' + p.routineCategory + '）' : '')) : '非例行貼文';
       var appTxt = p.approvedBy ? ('核可：' + p.approvedBy + (p.approvalType === 'self_routine' ? '（例行自核）' : '（主管核可）')) : '尚未核可';
       info.innerHTML =
         '<span>預定：' + p.scheduledAt + '</span>' +
@@ -1375,7 +1388,7 @@ footer {
   document.querySelectorAll('input[name="target"], input[name="is_routine"]').forEach(function (inp) {
     inp.addEventListener('change', updateComposeUI);
   });
-  ['post-title', 'post-body', 'sched-date', 'sched-time'].forEach(function (id) {
+  ['post-title', 'post-body', 'ig-body', 'post-link', 'sched-date', 'sched-time'].forEach(function (id) {
     el(id).addEventListener('input', updateComposeUI);
   });
 
@@ -1435,6 +1448,11 @@ footer {
       showFeedback('danger', 'Instagram 不支援純文字貼文：已勾選 IG，請先上傳一張圖片再送出。');
       return;
     }
+    var igEffective = el('ig-body').value.trim() ? el('ig-body').value.trim() : body;
+    if (!asDraft && hasIgSelected() && Array.from(igEffective).length > 2200) {
+      showFeedback('danger', 'IG 有效文案已達 ' + Array.from(igEffective).length + ' 字，超過 2,200 字上限，請精簡主文案或另填 IG 專用文案。');
+      return;
+    }
     if (!dt || !tm) {
       showFeedback('danger', '請選擇預定發布日期與時間。');
       return;
@@ -1464,6 +1482,7 @@ footer {
       body: body,
       targets: tgs.map(function (k) { return TARGET_LABELS[k] || k; }),
       isRoutine: routine,
+      routineCategory: routine ? el('routine-cat').options[el('routine-cat').selectedIndex].text : '',
       status: status,
       scheduledAt: dt + ' ' + tm,
       day: dt,
