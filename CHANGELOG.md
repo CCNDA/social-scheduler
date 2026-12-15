@@ -13,6 +13,7 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 - Build responsive Post Editor, Mobile FB/IG Preview, Weekly 7-day / Mobile 1-column Calendar, Full List View, and Immutable Audit Log viewer (`public/index.php`, `public/api.php`, `public/media.php`, `public/assets/app.css`, `public/assets/app.js`).
 - Enforce all W1/W2 guardrails on both frontend and backend: paragraph blank-line normalization, IG mandatory `.jpg` image and 2,200-char effective copy validation, FB photo+link vs link-card hints, `ig_enabled` channel enforcement, Same-Origin + CSRF + RBAC guards, and `edit_after_approve` downgrade protection on scheduled posts.
 - Add automated PHP test suites (`tests/test_config_media.php`, `tests/test_store.php`, `tests/test_w2_http.php`) and extend `tools/check.sh` to verify PHP 8.3 `pdo_sqlite`/`gd`/`mbstring` extensions, PHP/JS syntax, and all test suites.
+- Harden W2 per code review: replace `PDO::inTransaction()` checks with explicit `social_tx()` `BEGIN IMMEDIATE` rollback helper, auto-rotate JPEG EXIF Orientation (1–8) before scaling with 40MP total pixel cap, enforce `updated_at` optimistic locking (409 on concurrent edits), derive `image_public_url` strictly on the server from `image_object_key`, fix 320px narrow-viewport grid overflow (`minmax(0, 1fr)`), sanitize bootstrap error output, and add `sched-time`/`ig-body` ARIA labels plus WAI-ARIA tab arrow-key navigation.
 
 ## [0.1.1] - 2026-12-08 —— W1 Cold-Read Round 1 Revisions
 

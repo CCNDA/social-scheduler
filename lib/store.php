@@ -91,14 +91,64 @@ function social_normalize_body(string $raw): string
 }
 
 /**
- * Current time formatted as ISO 8601 with configured timezone offset.
+ * Execute a callback inside a SQLite `BEGIN IMMEDIATE` transaction with guaranteed ROLLBACK.
+ *
+ * Note: `pdo_sqlite` does not update `PDO::inTransaction()` when a transaction is started via
+ * `PDO::exec('BEGIN IMMEDIATE')`, so an explicit `$began` flag is used instead.
+ *
+ * @template T
+ * @param callable(): T $fn
+ * @return T
+ */
+function social_tx(PDO $pdo, callable $fn): mixed
+{
+    $pdo->exec('BEGIN IMMEDIATE');
+    $began = true;
+    try {
+        $result = $fn();
+        $pdo->exec('COMMIT');
+        $began = false;
+        return $result;
+    } catch (Throwable $e) {
+        if ($began) {
+            try {
+                $pdo->exec('ROLLBACK');
+            } catch (Throwable) {
+                // Ignore if SQLite already rolled back automatically on a fatal constraint/IO error.
+            }
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Current time formatted as ISO 8601 with microsecond precision and configured timezone offset.
  *
  * @param array<string, mixed> $config
  */
 function social_now_iso(array $config): string
 {
     $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
-    return (new DateTimeImmutable('now', $tz))->format(DateTimeInterface::ATOM);
+    return (new DateTimeImmutable('now', $tz))->format('Y-m-d\TH:i:s.uP');
+}
+
+/**
+ * Return a timestamp guaranteed to differ from `$previousIso` for strict optimistic locking.
+ *
+ * @param array<string, mixed> $config
+ */
+function social_next_updated_at(array $config, string $previousIso): string
+{
+    $now = social_now_iso($config);
+    if ($now !== $previousIso) {
+        return $now;
+    }
+    try {
+        $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+        return (new DateTimeImmutable($previousIso))->setTimezone($tz)->modify('+1 microsecond')->format('Y-m-d\TH:i:s.uP');
+    } catch (Throwable) {
+        return $now . '.1';
+    }
 }
 
 /**
@@ -201,15 +251,17 @@ function social_validate_post_payload(array $payload, array $config): array
     }
 
     $imageKey = trim((string) ($payload['image_object_key'] ?? ''));
-    $imageUrl = trim((string) ($payload['image_public_url'] ?? ''));
-    if ($imageKey !== '' && !social_is_valid_object_key($imageKey, (string) ($config['media']['prefix'] ?? 'social/'))) {
-        $errors[] = '圖片物件鍵值格式無效。';
-    }
-    if ($imageUrl !== '' && !social_is_valid_jpg_url($imageUrl)) {
-        $errors[] = '圖片公開網址必須為有效的 .jpg 網址。';
-    }
-    if (($imageKey === '') !== ($imageUrl === '')) {
-        $errors[] = '圖片物件鍵值與公開網址必須成對提供或同時為空。';
+    $imageUrl = '';
+    if ($imageKey !== '') {
+        if (!social_is_valid_object_key($imageKey, (string) ($config['media']['prefix'] ?? 'social/'))) {
+            $errors[] = '圖片物件鍵值格式無效。';
+        } else {
+            try {
+                $imageUrl = social_build_image_public_url($config, $imageKey);
+            } catch (SocialMediaException $e) {
+                $errors[] = $e->getMessage();
+            }
+        }
     }
 
     $isRoutine = !empty($payload['is_routine']) ? 1 : 0;
@@ -515,8 +567,7 @@ function social_create_post(PDO $pdo, array $config, array $user, array $payload
     $actorEmail = (string) $user['email'];
     $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
 
-    $pdo->exec('BEGIN IMMEDIATE');
-    try {
+    $postId = social_tx($pdo, static function () use ($pdo, $clean, $actorEmail, $actorRole, $now): int {
         $stmt = $pdo->prepare(
             'INSERT INTO social_posts (
                 title, body, ig_body_override, link_url,
@@ -546,7 +597,7 @@ function social_create_post(PDO $pdo, array $config, array $user, array $payload
             ':created_at' => $now,
             ':updated_at' => $now,
         ]);
-        $postId = (int) $pdo->lastInsertId();
+        $newId = (int) $pdo->lastInsertId();
 
         $tStmt = $pdo->prepare(
             'INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key)
@@ -554,22 +605,17 @@ function social_create_post(PDO $pdo, array $config, array $user, array $payload
         );
         foreach ($clean['targets'] as $t) {
             $tStmt->execute([
-                ':post_id' => $postId,
+                ':post_id' => $newId,
                 ':channel_key' => $t['channel_key'],
                 ':platform' => $t['platform'],
                 ':target_status' => 'pending',
-                ':idempotency_key' => "post_{$postId}_{$t['channel_key']}_{$t['platform']}",
+                ':idempotency_key' => "post_{$newId}_{$t['channel_key']}_{$t['platform']}",
             ]);
         }
 
-        social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, 'create', '', 'draft', '建立草稿', $now);
-        $pdo->exec('COMMIT');
-    } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->exec('ROLLBACK');
-        }
-        throw $e;
-    }
+        social_write_audit_log($pdo, $newId, $actorEmail, $actorRole, 'create', '', 'draft', '建立草稿', $now);
+        return $newId;
+    });
 
     $post = social_get_post($pdo, $postId);
     return [
@@ -595,14 +641,19 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
     $actorEmail = (string) $user['email'];
     $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
 
-    $orphanedImageKey = '';
-    $notice = '貼文已更新。';
+    $expectedUpdatedAt = trim((string) ($payload['expected_updated_at'] ?? $payload['updated_at'] ?? ''));
 
-    $pdo->exec('BEGIN IMMEDIATE');
-    try {
+    $txResult = social_tx($pdo, static function () use ($pdo, $config, $postId, $clean, $actorEmail, $actorRole, $expectedUpdatedAt): array {
+        $orphanedImageKey = '';
+        $notice = '貼文已更新。';
+
         $existing = social_get_post($pdo, $postId);
         if ($existing === null) {
             throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+
+        if ($expectedUpdatedAt !== '' && (string) $existing['updated_at'] !== $expectedUpdatedAt) {
+            throw new SocialConflictException('這篇剛被別人改過，請重新整理後再編輯。');
         }
 
         $oldStatus = (string) $existing['status'];
@@ -696,8 +747,9 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
             $notice = '已更新貼文並轉回草稿，請重新送審。';
         }
 
-        $updStmt = $pdo->prepare(
-            'UPDATE social_posts SET
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+
+        $updSql = 'UPDATE social_posts SET
                 title = :title,
                 body = :body,
                 ig_body_override = :ig_body_override,
@@ -713,9 +765,8 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
                 approved_at = :approved_at,
                 approval_type = :approval_type,
                 updated_at = :updated_at
-             WHERE id = :id'
-        );
-        $updStmt->execute([
+             WHERE id = :id';
+        $updParams = [
             ':title' => $clean['title'],
             ':body' => $clean['body'],
             ':ig_body_override' => $clean['ig_body_override'],
@@ -732,7 +783,16 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
             ':approval_type' => $approvalType,
             ':updated_at' => $now,
             ':id' => $postId,
-        ]);
+        ];
+        if ($expectedUpdatedAt !== '') {
+            $updSql .= ' AND updated_at = :expected_updated_at';
+            $updParams[':expected_updated_at'] = $expectedUpdatedAt;
+        }
+        $updStmt = $pdo->prepare($updSql);
+        $updStmt->execute($updParams);
+        if ($updStmt->rowCount() === 0) {
+            throw new SocialConflictException('這篇剛被別人改過，請重新整理後再編輯。');
+        }
 
         if ($oldTargets !== $newTargets) {
             $delT = $pdo->prepare('DELETE FROM social_post_targets WHERE post_id = :id');
@@ -761,18 +821,16 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
         }
 
         social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, $auditAction, $oldStatus, $newStatus, $auditNote, $now);
-        $pdo->exec('COMMIT');
-    } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->exec('ROLLBACK');
-        }
-        throw $e;
-    }
+        return [
+            'notice' => $notice,
+            'orphaned_image_key' => $orphanedImageKey,
+        ];
+    });
 
     $post = social_get_post($pdo, $postId);
     return [
         'post' => $post ?? [],
-        'notice' => $notice,
-        'orphaned_image_key' => $orphanedImageKey,
+        'notice' => $txResult['notice'],
+        'orphaned_image_key' => $txResult['orphaned_image_key'],
     ];
 }

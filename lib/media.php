@@ -32,12 +32,114 @@ function social_is_valid_object_key(string $objectKey, string $prefix = 'social/
 }
 
 /**
+ * Read EXIF Orientation tag (1..8) from JPEG bytes using exif_read_data over an in-memory stream.
+ */
+function social_read_jpeg_orientation(string $rawBytes): int
+{
+    if (!function_exists('exif_read_data')) {
+        return 1;
+    }
+    $fp = @fopen('php://temp', 'r+b');
+    if ($fp === false) {
+        return 1;
+    }
+    try {
+        fwrite($fp, $rawBytes);
+        rewind($fp);
+        $exif = @exif_read_data($fp, 'IFD0');
+        if (!is_array($exif)) {
+            return 1;
+        }
+        $ori = (int) ($exif['Orientation'] ?? 1);
+        return ($ori >= 1 && $ori <= 8) ? $ori : 1;
+    } finally {
+        fclose($fp);
+    }
+}
+
+/**
+ * Normalize GD image orientation according to EXIF Orientation (1..8) before resizing.
+ */
+function social_apply_exif_orientation(GdImage $img, int $orientation): GdImage
+{
+    if ($orientation <= 1 || $orientation > 8) {
+        return $img;
+    }
+
+    $rotate = static function (GdImage $src, float $angle): GdImage {
+        $rot = imagerotate($src, $angle, 0);
+        if ($rot === false) {
+            throw new SocialMediaException('圖片依 EXIF 方向轉正失敗。');
+        }
+        if ($rot !== $src) {
+            unset($src);
+        }
+        return $rot;
+    };
+
+    return match ($orientation) {
+        2 => (static function (GdImage $src): GdImage {
+            imageflip($src, IMG_FLIP_HORIZONTAL);
+            return $src;
+        })($img),
+        3 => $rotate($img, 180.0),
+        4 => (static function (GdImage $src): GdImage {
+            imageflip($src, IMG_FLIP_VERTICAL);
+            return $src;
+        })($img),
+        5 => (static function (GdImage $src) use ($rotate): GdImage {
+            $rot = $rotate($src, -90.0);
+            imageflip($rot, IMG_FLIP_HORIZONTAL);
+            return $rot;
+        })($img),
+        6 => $rotate($img, -90.0),
+        7 => (static function (GdImage $src) use ($rotate): GdImage {
+            $rot = $rotate($src, 90.0);
+            imageflip($rot, IMG_FLIP_HORIZONTAL);
+            return $rot;
+        })($img),
+        8 => $rotate($img, 90.0),
+        default => $img,
+    };
+}
+
+/**
+ * Derive authoritative public image URL from validated object key and active media driver.
+ *
+ * @param array<string, mixed> $config
+ */
+function social_build_image_public_url(array $config, string $objectKey): string
+{
+    if ($objectKey === '') {
+        return '';
+    }
+    $mediaCfg = $config['media'] ?? [];
+    $prefix = (string) ($mediaCfg['prefix'] ?? 'social/');
+    if (!social_is_valid_object_key($objectKey, $prefix)) {
+        throw new SocialMediaException('無效的圖片物件鍵值。');
+    }
+    $driver = (string) ($mediaCfg['driver'] ?? 'local');
+    if ($driver === 's3') {
+        $publicBase = rtrim((string) ($mediaCfg['public_base_url'] ?? ''), '/');
+        if ($publicBase === '' || !preg_match('#^https://#i', $publicBase)) {
+            throw new SocialMediaException('S3／R2 模式缺少有效的 MEDIA_PUBLIC_BASE_URL（須為 https://）。');
+        }
+        return $publicBase . '/' . ltrim($objectKey, '/');
+    }
+    return 'media.php?key=' . rawurlencode($objectKey);
+}
+
+/**
  * Re-encode raw uploaded bytes (JPEG/PNG/WebP) into a clean JPEG byte string via GD.
  *
  * @return array{jpeg_bytes: string, width: int, height: int}
  */
-function social_reencode_to_clean_jpeg(string $rawBytes, int $maxBytes = 8388608, int $maxDimension = 2048): array
-{
+function social_reencode_to_clean_jpeg(
+    string $rawBytes,
+    int $maxBytes = 8388608,
+    int $maxDimension = 2048,
+    int $maxPixels = 40000000
+): array {
     if (!extension_loaded('gd')) {
         throw new SocialMediaException('Server missing required PHP extension: gd');
     }
@@ -62,15 +164,27 @@ function social_reencode_to_clean_jpeg(string $rawBytes, int $maxBytes = 8388608
     if ($srcW < 1 || $srcH < 1 || $srcW > 12000 || $srcH > 12000) {
         throw new SocialMediaException('圖片尺寸不合法（過小或超過 12000px 上限）。');
     }
+    if ($maxPixels > 0 && ($srcW * $srcH) > $maxPixels) {
+        $mp = round($maxPixels / 1_000_000, 1);
+        throw new SocialMediaException("圖片總像素超過上限（最大 {$mp}MP）。");
+    }
 
     $allowedTypes = [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP];
     if (!in_array($imgType, $allowedTypes, true)) {
         throw new SocialMediaException('不支援的圖片格式，僅允許 JPEG、PNG 或 WebP。');
     }
 
+    $orientation = ($imgType === IMAGETYPE_JPEG) ? social_read_jpeg_orientation($rawBytes) : 1;
+
     $srcImg = @imagecreatefromstring($rawBytes);
     if ($srcImg === false) {
         throw new SocialMediaException('無法解碼圖片內容，請確認檔案未損毀。');
+    }
+
+    if ($orientation !== 1) {
+        $srcImg = social_apply_exif_orientation($srcImg, $orientation);
+        $srcW = imagesx($srcImg);
+        $srcH = imagesy($srcImg);
     }
 
     $dstW = $srcW;
@@ -83,7 +197,7 @@ function social_reencode_to_clean_jpeg(string $rawBytes, int $maxBytes = 8388608
 
     $canvas = imagecreatetruecolor($dstW, $dstH);
     if ($canvas === false) {
-        imagedestroy($srcImg);
+        unset($srcImg);
         throw new SocialMediaException('建立影像畫布失敗。');
     }
 
@@ -92,16 +206,16 @@ function social_reencode_to_clean_jpeg(string $rawBytes, int $maxBytes = 8388608
     imagealphablending($canvas, true);
 
     $copied = imagecopyresampled($canvas, $srcImg, 0, 0, 0, 0, $dstW, $dstH, $srcW, $srcH);
-    imagedestroy($srcImg);
+    unset($srcImg);
     if (!$copied) {
-        imagedestroy($canvas);
+        unset($canvas);
         throw new SocialMediaException('圖片重新採樣失敗。');
     }
 
     ob_start();
     $ok = imagejpeg($canvas, null, 88);
     $jpegBytes = ob_get_clean();
-    imagedestroy($canvas);
+    unset($canvas);
 
     if (!$ok || !is_string($jpegBytes) || $jpegBytes === '') {
         throw new SocialMediaException('轉存為乾淨 JPEG 格式失敗。');
@@ -291,7 +405,8 @@ function social_store_uploaded_image(array $config, string $rawBytes): array
     $reencoded = social_reencode_to_clean_jpeg(
         $rawBytes,
         (int) ($mediaCfg['max_bytes'] ?? 8388608),
-        (int) ($mediaCfg['max_dimension'] ?? 2048)
+        (int) ($mediaCfg['max_dimension'] ?? 2048),
+        (int) ($mediaCfg['max_pixels'] ?? 40000000)
     );
 
     $objectKey = social_generate_object_key($config);
@@ -303,8 +418,6 @@ function social_store_uploaded_image(array $config, string $rawBytes): array
         if ($resp['status'] < 200 || $resp['status'] >= 300) {
             throw new SocialMediaException("圖片上傳物件儲存失敗（HTTP {$resp['status']}）。");
         }
-        $publicBase = rtrim((string) $mediaCfg['public_base_url'], '/');
-        $publicUrl = $publicBase . '/' . ltrim($objectKey, '/');
     } else {
         $targetPath = social_local_media_path($config, $objectKey);
         $dir = dirname($targetPath);
@@ -314,8 +427,8 @@ function social_store_uploaded_image(array $config, string $rawBytes): array
         if (file_put_contents($targetPath, $jpegBytes, LOCK_EX) === false) {
             throw new SocialMediaException('寫入本機圖片檔案失敗。');
         }
-        $publicUrl = 'media.php?key=' . rawurlencode($objectKey);
     }
+    $publicUrl = social_build_image_public_url($config, $objectKey);
 
     return [
         'object_key' => $objectKey,

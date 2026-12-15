@@ -117,7 +117,8 @@ try {
     }
     assert_true($igLongBlocked, 'IG effective copy > 2200 Unicode chars must be blocked');
 
-    // Same 2,201-char FB body passes when concise ig_body_override is provided
+    // Same 2,201-char FB body passes when concise ig_body_override is provided;
+    // spoofed image_public_url is ignored and derived authoritatively on the server.
     $resOverride = social_create_post($pdo, $config, $editor, [
         'title' => '長文搭配IG精簡文案',
         'body' => $longBody,
@@ -127,12 +128,51 @@ try {
         'routine_category' => 'reading_group',
         'scheduled_at' => '2026-12-10 19:00',
         'image_object_key' => 'social/20261208-111111111111.jpg',
-        'image_public_url' => 'https://media.example.org/social/20261208-111111111111.jpg',
+        'image_public_url' => 'https://evil.example.net/spoofed.jpg',
         'targets' => ['main:fb', 'main:ig'],
     ]);
     $post1 = $resOverride['post'];
     assert_true($post1['id'] > 0 && $post1['status'] === 'draft', 'Post with valid IG override saved as draft');
+    assert_true(
+        $post1['image_public_url'] === 'media.php?key=' . rawurlencode('social/20261208-111111111111.jpg'),
+        'Server must derive image_public_url from image_object_key and ignore client-supplied URL'
+    );
     assert_true(count($post1['targets']) === 2, 'Two targets persisted with idempotency keys');
+
+    // Verify S3 driver server-side image_public_url derivation from MEDIA_PUBLIC_BASE_URL
+    $s3Config = $config;
+    $s3Config['media']['driver'] = 's3';
+    $s3Config['media']['public_base_url'] = 'https://media.example.org';
+    $s3Validated = social_validate_post_payload([
+        'title' => 'S3 URL 推導測試',
+        'body' => '測試文案',
+        'is_routine' => 0,
+        'scheduled_at' => '2026-12-10 19:00',
+        'image_object_key' => 'social/20261208-333333333333.jpg',
+        'image_public_url' => 'https://evil.example.net/wrong.jpg',
+        'targets' => ['main:fb', 'main:ig'],
+    ], $s3Config);
+    assert_true(
+        $s3Validated['image_public_url'] === 'https://media.example.org/social/20261208-333333333333.jpg',
+        'S3 driver must derive image_public_url strictly from MEDIA_PUBLIC_BASE_URL + object_key'
+    );
+
+    // Spoofed image_public_url without image_object_key must be cleared and still blocked on IG
+    $igSpoofBlocked = false;
+    try {
+        social_create_post($pdo, $config, $editor, [
+            'title' => '偽造圖片網址無鍵值',
+            'body' => '測試文案',
+            'is_routine' => 0,
+            'scheduled_at' => '2026-12-10 19:00',
+            'image_object_key' => '',
+            'image_public_url' => 'https://evil.example.net/spoofed.jpg',
+            'targets' => ['main:ig'],
+        ]);
+    } catch (SocialValidationException $e) {
+        $igSpoofBlocked = str_contains($e->getMessage(), '必須先上傳一張圖片');
+    }
+    assert_true($igSpoofBlocked, 'Client image_public_url without object_key must be ignored and fail IG check');
 
     // 5. Reject non-https link_url
     $badLinkBlocked = false;
@@ -249,7 +289,77 @@ try {
     }
     assert_true($tamperBlocked, 'DELETE on social_audit_logs must be blocked by SQLite trigger');
 
-    echo "OK: SQLite store, guardrails, calendar queries, post-approval downgrade, and audit immutability verified\n";
+    // 10. Transaction ROLLBACK on exception: update on missing post must not leave open transaction on same PDO
+    $notFoundCaught = false;
+    try {
+        social_update_post($pdo, $config, $editor, 999999, [
+            'title' => '不存在的貼文',
+            'body' => '測試 rollback',
+            'is_routine' => 0,
+            'scheduled_at' => '2026-12-18 10:00',
+            'targets' => ['events:fb'],
+        ]);
+    } catch (SocialNotFoundException) {
+        $notFoundCaught = true;
+    }
+    assert_true($notFoundCaught, 'Updating non-existent post throws SocialNotFoundException');
+
+    // Same PDO connection must immediately succeed on a subsequent create (verifies ROLLBACK executed)
+    $resAfterErr = social_create_post($pdo, $config, $editor, [
+        'title' => '例外後同連線建立測試',
+        'body' => '確認交易已正確回滾並釋放寫入鎖',
+        'is_routine' => 0,
+        'scheduled_at' => '2026-12-18 12:00',
+        'targets' => ['events:fb'],
+    ]);
+    $post3 = $resAfterErr['post'];
+    assert_true($post3['id'] > 0, 'Same PDO connection can create a post right after failed update');
+
+    // 11. Optimistic locking: concurrent edits on same post return 409 without overwriting
+    $seenUpdatedAt = (string) $post3['updated_at'];
+    $resEditA = social_update_post($pdo, $config, $editor, $post3['id'], [
+        'title' => '編輯 A 修改後的標題',
+        'body' => $post3['body'],
+        'is_routine' => 0,
+        'scheduled_at' => '2026-12-18 12:00',
+        'targets' => ['events:fb'],
+        'expected_updated_at' => $seenUpdatedAt,
+    ]);
+    assert_true($resEditA['post']['title'] === '編輯 A 修改後的標題', 'Editor A save with matching updated_at succeeds');
+    assert_true($resEditA['post']['updated_at'] !== $seenUpdatedAt, 'updated_at advances strictly after update');
+
+    $staleBlocked = false;
+    try {
+        social_update_post($pdo, $config, $approver, $post3['id'], [
+            'title' => $post3['title'],
+            'body' => '編輯 B 拿舊版本試圖覆蓋',
+            'is_routine' => 0,
+            'scheduled_at' => '2026-12-18 12:00',
+            'targets' => ['events:fb'],
+            'expected_updated_at' => $seenUpdatedAt,
+        ]);
+    } catch (SocialConflictException $e) {
+        $staleBlocked = str_contains($e->getMessage(), '剛被別人改過');
+    }
+    assert_true($staleBlocked, 'Stale expected_updated_at must throw SocialConflictException (409)');
+
+    $reloadedPost3 = social_get_post($pdo, $post3['id']);
+    assert_true(
+        $reloadedPost3 !== null && $reloadedPost3['title'] === '編輯 A 修改後的標題',
+        'Editor A title must remain intact after Editor B stale conflict'
+    );
+
+    // Verify transaction rolled back cleanly after optimistic lock conflict too
+    $resAfterConflict = social_create_post($pdo, $config, $editor, [
+        'title' => '樂觀鎖衝突後同連線仍可寫入',
+        'body' => '交易乾淨回滾驗證',
+        'is_routine' => 0,
+        'scheduled_at' => '2026-12-19 09:00',
+        'targets' => ['events:fb'],
+    ]);
+    assert_true($resAfterConflict['post']['id'] > 0, 'Same PDO connection remains usable after optimistic-lock rollback');
+
+    echo "OK: SQLite store, rollback, optimistic locking, server URL derivation, guardrails, and audit immutability verified\n";
 } finally {
     $pdo = null;
     putenv('SOCIAL_STATE_DIR');

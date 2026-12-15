@@ -719,18 +719,18 @@ footer {
 .hidden { display: none !important; }
 
 @media (max-width: 860px) {
-  .compose-grid { grid-template-columns: 1fr; }
+  .compose-grid { grid-template-columns: minmax(0, 1fr); }
   .preview-box { position: static; }
-  .cal-grid { grid-template-columns: 1fr; }
+  .cal-grid { grid-template-columns: minmax(0, 1fr); }
   .cal-day { min-height: auto; }
 }
 
 @media (max-width: 520px) {
   .wrap { padding: 12px 14px; }
   .panel { padding: 14px; }
-  .radio-group { grid-template-columns: 1fr; }
-  .time-row { grid-template-columns: 1fr; }
-  .filter-bar { grid-template-columns: 1fr; }
+  .radio-group { grid-template-columns: minmax(0, 1fr); }
+  .time-row { grid-template-columns: minmax(0, 1fr); }
+  .filter-bar { grid-template-columns: minmax(0, 1fr); }
   .tab-btn { flex: 1 1 auto; justify-content: center; padding: 9px 10px; font-size: 14px; }
   .btn-row .btn { width: 100%; }
 }

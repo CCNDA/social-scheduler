@@ -455,6 +455,7 @@ function social_load_config(?string $repoRoot = null): array
             'secret_access_key' => $mediaSecret,
             'max_bytes' => 8 * 1024 * 1024,
             'max_dimension' => 2048,
+            'max_pixels' => 40_000_000,
         ],
     ];
 }

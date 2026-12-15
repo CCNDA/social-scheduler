@@ -135,11 +135,11 @@ function social_render_main_page(array $config, array $user, array $posts, array
     </div>
 
     <nav class="tabs" role="tablist" aria-label="功能分頁">
-      <button type="button" class="tab-btn" role="tab" id="tab-compose" aria-selected="true" aria-controls="view-compose">貼文編輯</button>
-      <button type="button" class="tab-btn" role="tab" id="tab-calendar" aria-selected="false" aria-controls="view-calendar">
+      <button type="button" class="tab-btn" role="tab" id="tab-compose" aria-selected="true" aria-controls="view-compose" tabindex="0">貼文編輯</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-calendar" aria-selected="false" aria-controls="view-calendar" tabindex="-1">
         發文日曆 <span class="tab-count" id="cnt-cal"><?= count($posts) ?></span>
       </button>
-      <button type="button" class="tab-btn" role="tab" id="tab-approval" aria-selected="false" aria-controls="view-approval">
+      <button type="button" class="tab-btn" role="tab" id="tab-approval" aria-selected="false" aria-controls="view-approval" tabindex="-1">
         待核可與稽核紀錄 <span class="tab-count" id="cnt-pending"><?= $pendingCount ?></span>
       </button>
     </nav>
@@ -161,6 +161,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
         </div>
 
         <input type="hidden" id="post-id" name="id" value="">
+        <input type="hidden" id="post-updated-at" name="expected_updated_at" value="">
         <input type="hidden" id="image-object-key" name="image_object_key" value="">
         <input type="hidden" id="image-public-url" name="image_public_url" value="">
 
@@ -261,7 +262,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
           <details class="opt-box" id="ig-override-box">
             <summary>展開：另外填寫 IG 專用文案（選填，上限 2,200 字）</summary>
             <p class="hint sub-hint">若 IG 需要精簡連結或補充標籤可填寫於此；留空則沿用上方主文案。</p>
-            <textarea id="ig-body" name="ig_body_override" class="ig-textarea" placeholder="選填：留空代表與上方主文案相同"></textarea>
+            <textarea id="ig-body" name="ig_body_override" class="ig-textarea" aria-label="IG 專用文案（選填，上限 2,200 字）" placeholder="選填：留空代表與上方主文案相同"></textarea>
           </details>
         </div>
 
@@ -294,8 +295,8 @@ function social_render_main_page(array $config, array $user, array $posts, array
         <div class="field">
           <label class="lbl" for="sched-date">預定發布時間（<?= h((string) $config['timezone']) ?>） <span class="req">*</span></label>
           <div class="time-row">
-            <input type="date" id="sched-date" value="<?= h($defaultDate) ?>">
-            <input type="time" id="sched-time" value="<?= h($defaultTime) ?>" step="300">
+            <input type="date" id="sched-date" aria-label="預定發布日期" value="<?= h($defaultDate) ?>">
+            <input type="time" id="sched-time" aria-label="預定發布時間" value="<?= h($defaultTime) ?>" step="300">
           </div>
           <div class="quick-times" aria-label="常用發布時段">
             <?php foreach ($site['quick_publish_times'] as $qt): ?>
@@ -421,7 +422,8 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
     try {
         $config = social_load_config();
     } catch (Throwable $e) {
-        social_render_error_page('設定檔載入錯誤', $e->getMessage(), 500);
+        error_log('social-scheduler config load error: ' . $e->getMessage());
+        social_render_error_page('設定檔載入錯誤', '無法載入系統設定檔，請聯絡管理員檢查伺服器日誌與設定檔格式。', 500);
         exit;
     }
 

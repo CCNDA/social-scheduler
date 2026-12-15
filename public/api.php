@@ -160,6 +160,10 @@ function social_handle_api_request(
         if ($action === 'save_post') {
             $postId = isset($json['id']) && is_numeric($json['id']) ? (int) $json['id'] : 0;
             if ($postId > 0) {
+                $expectedUpdatedAt = trim((string) ($json['expected_updated_at'] ?? $json['updated_at'] ?? ''));
+                if ($expectedUpdatedAt === '') {
+                    throw new SocialConflictException('缺少貼文版本時間，請重新整理頁面後再儲存。');
+                }
                 $res = social_update_post($pdo, $config, $user, $postId, $json);
             } else {
                 $res = social_create_post($pdo, $config, $user, $json);
@@ -224,6 +228,6 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
     } catch (Throwable $e) {
         error_log('social-scheduler api bootstrap error: ' . $e->getMessage());
         http_response_code(500);
-        echo json_encode(['ok' => false, 'error' => '系統設定載入失敗：' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['ok' => false, 'error' => '系統設定載入失敗，請聯絡管理員檢查伺服器日誌。'], JSON_UNESCAPED_UNICODE);
     }
 }

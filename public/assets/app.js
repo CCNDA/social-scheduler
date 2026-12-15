@@ -249,7 +249,9 @@
     state.tab = tab;
     ['compose', 'calendar', 'approval'].forEach(function (name) {
       var active = name === tab;
-      el('tab-' + name).setAttribute('aria-selected', active ? 'true' : 'false');
+      var btn = el('tab-' + name);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.setAttribute('tabindex', active ? '0' : '-1');
       el('view-' + name).classList.toggle('hidden', !active);
     });
     if (tab === 'calendar') {
@@ -262,6 +264,7 @@
   function resetFormToNew() {
     state.editingPost = null;
     el('post-id').value = '';
+    el('post-updated-at').value = '';
     el('form-heading').textContent = '建立新貼文';
     el('btn-new-post').classList.add('hidden');
     el('edit-status-banner').classList.add('hidden');
@@ -294,6 +297,7 @@
   function loadPostIntoEditor(post) {
     state.editingPost = post;
     el('post-id').value = String(post.id);
+    el('post-updated-at').value = post.updated_at || '';
     el('form-heading').textContent = '編輯貼文 #' + post.id;
     el('btn-new-post').classList.remove('hidden');
 
@@ -709,14 +713,16 @@
       ig_body_override: el('ig-body').value,
       link_url: el('post-link').value.trim(),
       image_object_key: el('image-object-key').value.trim(),
-      image_public_url: el('image-public-url').value.trim(),
       is_routine: isRoutineSelected() ? 1 : 0,
       routine_category: isRoutineSelected() ? el('routine-cat').value : '',
       scheduled_at: el('sched-date').value + ' ' + el('sched-time').value,
       targets: selectedTargets()
     };
     var idVal = el('post-id').value.trim();
-    if (idVal) payload.id = Number(idVal);
+    if (idVal) {
+      payload.id = Number(idVal);
+      payload.expected_updated_at = el('post-updated-at').value.trim();
+    }
 
     var btn = el('btn-save-draft');
     btn.disabled = true;
@@ -757,10 +763,25 @@
       });
   }
 
-  // Event bindings
-  el('tab-compose').addEventListener('click', function () { switchTab('compose'); });
-  el('tab-calendar').addEventListener('click', function () { switchTab('calendar'); });
-  el('tab-approval').addEventListener('click', function () { switchTab('approval'); });
+  // Event bindings (with WAI-ARIA Tabs arrow-key navigation)
+  var TAB_NAMES = ['compose', 'calendar', 'approval'];
+  TAB_NAMES.forEach(function (name, idx) {
+    var tabBtn = el('tab-' + name);
+    tabBtn.addEventListener('click', function () { switchTab(name); });
+    tabBtn.addEventListener('keydown', function (ev) {
+      var nextIdx = null;
+      if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % TAB_NAMES.length;
+      else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + TAB_NAMES.length) % TAB_NAMES.length;
+      else if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = TAB_NAMES.length - 1;
+      if (nextIdx !== null) {
+        ev.preventDefault();
+        var nextName = TAB_NAMES[nextIdx];
+        switchTab(nextName);
+        el('tab-' + nextName).focus();
+      }
+    });
+  });
 
   ['post-title', 'post-body', 'ig-body', 'post-link', 'sched-date', 'sched-time'].forEach(function (id) {
     el(id).addEventListener('input', updateComposeUI);

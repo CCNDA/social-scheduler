@@ -74,6 +74,9 @@ try {
     assert_true(str_contains($html, '--brand: #8a4a32;'), 'Rendered HTML injects custom --brand color');
     assert_true(!str_contains($html, '<script>xss</script>'), 'XSS payload escaped in HTML output');
     assert_true(str_contains($html, 'Grace &lt;script&gt;xss&lt;/script&gt; Org'), 'Escaped org name rendered safely');
+    assert_true(str_contains($html, 'id="sched-time" aria-label="預定發布時間"'), 'sched-time input has accessible aria-label');
+    assert_true(str_contains($html, 'id="ig-body" name="ig_body_override" class="ig-textarea" aria-label="IG 專用文案'), 'ig-body textarea has accessible aria-label');
+    assert_true(str_contains($html, 'id="post-updated-at"'), 'Editor form includes hidden post-updated-at optimistic lock field');
 
     // 2. Service token (no email header) denied with 403 on both GET and POST
     $resSvcGet = social_handle_api_request($config, $pdo, [
@@ -139,7 +142,7 @@ try {
     $tmpPng = $tmpRoot . DIRECTORY_SEPARATOR . 'sample.png';
     $im = imagecreatetruecolor(60, 60);
     imagepng($im, $tmpPng);
-    imagedestroy($im);
+    unset($im);
 
     $resUpload = social_handle_api_request($config, $pdo, [
         'REQUEST_METHOD' => 'POST',
@@ -161,13 +164,78 @@ try {
         'title' => 'API 測試草稿',
         'body' => "第一段\n\n第二段",
         'image_object_key' => $media['object_key'],
-        'image_public_url' => $media['public_url'],
+        'image_public_url' => 'https://evil.example.net/spoof.jpg',
         'is_routine' => 1,
         'routine_category' => 'event_digest',
         'scheduled_at' => '2026-12-10 19:00',
         'targets' => ['main:fb', 'main:ig'],
     ], JSON_UNESCAPED_UNICODE));
     assert_true($resSave['status'] === 200 && !empty($resSave['body']['post']['id']), 'Editor valid POST creates FB+IG draft');
+    $createdPost = $resSave['body']['post'];
+    assert_true(
+        $createdPost['image_public_url'] === $media['public_url'],
+        'API save_post derives image_public_url on server and ignores client spoofed URL'
+    );
+
+    // 6. Optimistic locking via HTTP API: missing expected_updated_at -> 409; stale expected_updated_at -> 409
+    $resNoVer = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'editor@example.org',
+    ], ['action' => 'save_post'], [], [], json_encode([
+        'id' => $createdPost['id'],
+        'title' => '缺少版本時間',
+        'body' => "第一段\n\n第二段",
+        'image_object_key' => $media['object_key'],
+        'is_routine' => 1,
+        'routine_category' => 'event_digest',
+        'scheduled_at' => '2026-12-10 19:00',
+        'targets' => ['main:fb', 'main:ig'],
+    ], JSON_UNESCAPED_UNICODE));
+    assert_true($resNoVer['status'] === 409, 'API save_post update without expected_updated_at must return 409');
+
+    $resEditA = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'editor@example.org',
+    ], ['action' => 'save_post'], [], [], json_encode([
+        'id' => $createdPost['id'],
+        'expected_updated_at' => $createdPost['updated_at'],
+        'title' => 'A 先改標題',
+        'body' => "第一段\n\n第二段",
+        'image_object_key' => $media['object_key'],
+        'is_routine' => 1,
+        'routine_category' => 'event_digest',
+        'scheduled_at' => '2026-12-10 19:00',
+        'targets' => ['main:fb', 'main:ig'],
+    ], JSON_UNESCAPED_UNICODE));
+    assert_true($resEditA['status'] === 200 && $resEditA['body']['post']['title'] === 'A 先改標題', 'API update with current expected_updated_at succeeds');
+
+    $resEditBStale = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'save_post'], [], [], json_encode([
+        'id' => $createdPost['id'],
+        'expected_updated_at' => $createdPost['updated_at'],
+        'title' => 'API 測試草稿',
+        'body' => 'B 用舊畫面改文案',
+        'image_object_key' => $media['object_key'],
+        'is_routine' => 1,
+        'routine_category' => 'event_digest',
+        'scheduled_at' => '2026-12-10 19:00',
+        'targets' => ['main:fb', 'main:ig'],
+    ], JSON_UNESCAPED_UNICODE));
+    assert_true($resEditBStale['status'] === 409, 'API stale concurrent edit must return 409');
+
+    $resGetAfter = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'GET',
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'editor@example.org',
+    ], ['action' => 'post', 'id' => $createdPost['id']], [], []);
+    assert_true($resGetAfter['status'] === 200 && $resGetAfter['body']['post']['title'] === 'A 先改標題', 'A title preserved after B 409 conflict');
 
     // Referenced image must NOT be deleted by remove_image
     $resNoDel = social_handle_api_request($config, $pdo, [
