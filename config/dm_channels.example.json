@@ -2,6 +2,7 @@
   "schema_version": 1,
   "min_confidence": 0.75,
   "repeat_auto_reply_cooldown_hours": 24,
+  "max_escalation_retries": 5,
   "default_escalation_target": "support_desk",
   "escalation_channels": ["telegram", "discord"],
   "platforms": {

@@ -26,22 +26,32 @@ CREATE TABLE IF NOT EXISTS dm_messages (
     suggested_reply   TEXT    NOT NULL DEFAULT '',
     escalation_reason TEXT    NOT NULL DEFAULT '',
     handler_name      TEXT    NOT NULL DEFAULT '',
-    status            TEXT    NOT NULL CHECK (status IN (
-                          'received',
-                          'auto_replied',
-                          'escalated',
-                          'human_replied',
-                          'ignored_spam',
-                          'failed'
-                      )),
-    received_at       TEXT    NOT NULL,
-    replied_at        TEXT    NOT NULL DEFAULT '',
-    updated_at        TEXT    NOT NULL,
+    status             TEXT    NOT NULL CHECK (status IN (
+                           'received',
+                           'processing',
+                           'replying',
+                           'auto_replied',
+                           'escalated',
+                           'human_replied',
+                           'ignored_spam',
+                           'failed',
+                           'dead'
+                       )),
+    claimed_at         TEXT    NOT NULL DEFAULT '',
+    reply_attempted_at TEXT    NOT NULL DEFAULT '',
+    retry_attempts     INTEGER NOT NULL DEFAULT 0 CHECK (retry_attempts >= 0),
+    next_retry_at      TEXT    NOT NULL DEFAULT '',
+    received_at        TEXT    NOT NULL,
+    replied_at         TEXT    NOT NULL DEFAULT '',
+    updated_at         TEXT    NOT NULL,
     UNIQUE (platform, external_msg_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_dm_messages_status_received
     ON dm_messages (status, received_at);
+
+CREATE INDEX IF NOT EXISTS idx_dm_messages_status_retry
+    ON dm_messages (status, next_retry_at, updated_at);
 
 CREATE INDEX IF NOT EXISTS idx_dm_messages_platform_category
     ON dm_messages (platform, category, received_at);
@@ -58,10 +68,12 @@ CREATE TABLE IF NOT EXISTS dm_audit_logs (
                       'retry_resume',
                       'classify',
                       'force_human_guard',
+                      'reply_prepare',
                       'auto_reply_ok',
                       'auto_reply_fail',
                       'escalate_tg_ok',
                       'escalate_tg_fail',
+                      'escalate_dead',
                       'human_reply',
                       'ignore_spam'
                   )),

@@ -82,12 +82,13 @@ def test_sender_hash_salt_required():
 
     assert dm.require_sender_hash_salt({"DM_SENDER_HASH_SALT": TEST_SALT}) == TEST_SALT
 
-    empty_rejected = False
-    try:
-        dm.hash_sender_id("fb", "U1001", salt="")
-    except ValueError:
-        empty_rejected = True
-    assert empty_rejected, "Empty salt must raise ValueError"
+    for bad_salt in ("", "a", "too-short-15chr"):
+        bad_rejected = False
+        try:
+            dm.hash_sender_id("fb", "U1001", salt=bad_salt)
+        except ValueError:
+            bad_rejected = True
+        assert bad_rejected, f"Short/empty salt must raise ValueError: {bad_salt!r}"
 
     h1 = dm.hash_sender_id("fb", "U1001", salt=TEST_SALT)
     h2 = dm.hash_sender_id("fb", "U1001", salt=TEST_SALT + "-other")
@@ -120,6 +121,15 @@ def test_pii_redaction_and_hard_guards_nfkc_keywords_money():
         ("住台北市仁爱路四段100号", "pii_address", "仁爱路四段100号", "[地址已遮罩]"),
         ("仁愛路100號5樓", "pii_address", "仁愛路100號", "[地址已遮罩]"),
         ("台灣大道二段200巷12弄3號", "pii_address", "台灣大道二段", "[地址已遮罩]"),
+        # Round-2 Should-Fix #3: segmented/dot/Chinese phone, obfuscated email, spaced ID, Chinese street number, segmented acct
+        ("手機 09 1234 5678", "pii_mobile", "09 1234 5678", "[電話已遮罩]"),
+        ("聯絡 0912.345.678", "pii_mobile", "0912.345.678", "[電話已遮罩]"),
+        ("我的電話是零九一二三四五六七八", "pii_mobile", "零九一二三四五六七八", "[電話已遮罩]"),
+        ("信箱 user at example dot org", "pii_email", "user at example dot org", "[Email已遮罩]"),
+        ("聯絡 user [at] example.org", "pii_email", "user [at] example.org", "[Email已遮罩]"),
+        ("身分證 A 123 456 789", "pii_national_id", "A 123 456 789", "[身分證已遮罩]"),
+        ("住在台北市信義區松仁路一百號", "pii_address", "松仁路一百號", "[地址已遮罩]"),
+        ("郵局帳號 0001234-0123456", "pii_account_number", "0001234-0123456", "[帳號已遮罩]"),
     ]
     for sample, expected_reason, forbidden_out, expected_mask in bypass_pii_cases:
         reasons = dm.detect_force_human_reasons(sample)
@@ -133,6 +143,8 @@ def test_pii_redaction_and_hard_guards_nfkc_keywords_money():
         "我想改資料",
         "幫我把教會電話改成新的",
         "收據可以再寄一次嗎",
+        "我的收據沒收到",
+        "幫我查我的收據",
         "退 費",
         "我要退费",
         "我 要 改 抬頭",
@@ -142,20 +154,39 @@ def test_pii_redaction_and_hard_guards_nfkc_keywords_money():
         assert reasons, f"Keyword/combo guard missed {sample!r}"
 
     # Should-Fix #2: Chinese numeral money amounts
-    for sample in ("我奉獻了五千元", "匯了 5 千", "捐了兩萬塊", "NT$ 1,200"):
+    for sample in ("我奉獻了五千元", "匯了 5 千", "伍仟元", "五千塊錢", "捐了兩萬塊", "NT$ 1,200", "捐了五千"):
         reasons = dm.detect_force_human_reasons(sample)
         assert "money_amount_mentioned" in reasons, f"Money guard missed {sample!r}: got {reasons}"
 
-    # Negative controls: benign FAQ queries and idioms must NOT be falsely flagged or over-redacted
+    # Negative controls: benign FAQ queries (2-3 per FAQ entry) & idioms/verses/dates MUST NOT trigger redline
     benign_cases = [
-        "請問 2026-12-16 奉獻收據預計什麼時候會寄發？共 3 本書。",
+        # faq_directory_lookup
         "請問教會名錄怎麼查？",
-        "點數中心兌換後大概何時出貨？",
+        "想查附近教會的聚會時間要去哪裡看？",
+        "中山路的教會幾點聚會？",
+        # faq_donation_receipt (including "我的收據什麼時候會寄")
+        "我的收據什麼時候會寄？",
+        "請問年度收據何時寄發？",
+        "請問 2026-12-16 奉獻收據預計什麼時候會寄發？共 3 本書。",
+        # faq_member_phone_verify
         "請問手機認證收不到簡訊？",
+        "我註冊會員帳號一直沒收到驗證碼怎麼辦？",
+        "手機認證簡訊大概要等多久？",
+        # faq_points_shipping
+        "點數中心兌換後大概何時出貨？",
+        "兌換禮品通常幾天會寄出？",
+        "點數兌換一般要幾個工作天？",
+        # Non-money idioms, scripture counts, dates, non-modify "悔改"
         "千萬不要忘記本週聚會時間",
+        "五餅二魚餵飽五千人的經文在哪",
+        "十萬火急！聚會在哪",
+        "兩千年前耶穌說的話",
+        "一萬年太久",
+        "悔改的資料哪裡找",
+        "2026/12/16 的約翰福音3:16 讀經進度",
     ]
     for benign in benign_cases:
-        assert dm.detect_force_human_reasons(benign) == [], f"False positive guard on {benign!r}"
+        assert dm.detect_force_human_reasons(benign) == [], f"False positive guard on {benign!r}: {dm.detect_force_human_reasons(benign)}"
         red_benign = dm.redact_pii_for_notice(benign)
         assert "已遮罩" not in red_benign, f"Over-redacted benign text: {red_benign!r}"
         assert red_benign == unicodedata.normalize("NFKC", benign)
@@ -265,22 +296,23 @@ def test_end_to_end_three_platforms_and_safety_guards():
         def fake_tg(payload: dict) -> None:
             tg_notices.append(payload)
 
-        # Missing salt in process_incoming_dm must be rejected
-        salt_err = False
-        try:
-            dm.process_incoming_dm(
-                conn,
-                dm.IncomingDM(platform="fb", external_msg_id="fb-nosalt", sender_id="FB0", message_text="hi"),
-                ch_cfg,
-                faq_map,
-                lambda _t, _c: {"category": "human", "confidence": 0.9},
-                fake_reply,
-                fake_tg,
-                sender_salt="",
-            )
-        except ValueError:
-            salt_err = True
-        assert salt_err, "process_incoming_dm must reject empty sender_salt"
+        # Missing or short (< 16 chars) salt in process_incoming_dm must be rejected
+        for bad_salt in ("", "a"):
+            salt_err = False
+            try:
+                dm.process_incoming_dm(
+                    conn,
+                    dm.IncomingDM(platform="fb", external_msg_id=f"fb-nosalt-{bad_salt}", sender_id="FB0", message_text="hi"),
+                    ch_cfg,
+                    faq_map,
+                    lambda _t, _c: {"category": "human", "confidence": 0.9},
+                    fake_reply,
+                    fake_tg,
+                    sender_salt=bad_salt,
+                )
+            except ValueError:
+                salt_err = True
+            assert salt_err, f"process_incoming_dm must reject short/empty sender_salt: {bad_salt!r}"
 
         # 1) LINE, FB, IG: each 1 FAQ auto-reply + 1 human escalation
         faq_cases = [
@@ -609,7 +641,8 @@ def test_crash_recovery_failed_retry_and_db_isolation():
         assert retry_res.status == "escalated"
         assert len(tg_notices) == 1
 
-        # Must-Fix #2c: background sweep retry_pending_dms recovers both 'failed' and stale 'received' rows
+        # Must-Fix #2c: background sweep retry_pending_dms recovers both due 'failed' and stale 'received' rows
+        t_sweep_base = datetime.datetime.now(dm.TW_TZ)
         dm.process_incoming_dm(
             conn,
             dm.IncomingDM(platform="fb", external_msg_id="fb-sweep-fail", sender_id="FB7003", message_text="請問合作方案？"),
@@ -619,9 +652,10 @@ def test_crash_recovery_failed_retry_and_db_isolation():
             fake_reply,
             lambda _p: (_ for _ in ()).throw(TimeoutError("tg timeout")),
             sender_salt=TEST_SALT,
+            now=t_sweep_base,
         )
-        old_ts = (datetime.datetime.now(dm.TW_TZ) - datetime.timedelta(minutes=15)).isoformat(timespec="seconds")
-        fresh_ts = datetime.datetime.now(dm.TW_TZ).isoformat(timespec="seconds")
+        old_ts = (t_sweep_base - datetime.timedelta(minutes=15)).isoformat(timespec="seconds")
+        fresh_ts = (t_sweep_base + datetime.timedelta(seconds=90)).isoformat(timespec="seconds")
         conn.execute(
             """
             INSERT INTO dm_messages (
@@ -640,18 +674,68 @@ def test_crash_recovery_failed_retry_and_db_isolation():
             """,
             (fresh_ts, fresh_ts),
         )
-        swept = dm.retry_pending_dms(conn, ch_cfg, fake_tg, stale_received_seconds=300)
-        swept_ids = {r.external_msg_id: r.status for r in swept}
-        assert swept_ids == {"fb-sweep-fail": "escalated", "fb-sweep-stale": "escalated"}
+        # Before backoff expires (t + 10s), fb-sweep-fail is skipped; only stale received is swept
+        swept_early = dm.retry_pending_dms(
+            conn,
+            ch_cfg,
+            fake_tg,
+            stale_received_seconds=300,
+            now=t_sweep_base + datetime.timedelta(seconds=10),
+        )
+        assert {r.external_msg_id: r.status for r in swept_early} == {"fb-sweep-stale": "escalated"}
+        # After backoff expires (t + 120s), fb-sweep-fail is retried & escalated; fresh row stays received
+        swept_due = dm.retry_pending_dms(
+            conn,
+            ch_cfg,
+            fake_tg,
+            stale_received_seconds=300,
+            now=t_sweep_base + datetime.timedelta(seconds=120),
+        )
+        assert {r.external_msg_id: r.status for r in swept_due} == {"fb-sweep-fail": "escalated"}
         fresh_row = conn.execute("SELECT status FROM dm_messages WHERE external_msg_id='fb-sweep-fresh'").fetchone()
         assert fresh_row["status"] == "received"
 
-        # Should-Fix #7: delivery succeeds, then DB UPDATE fails -> ROLLBACK cleanly, NO auto_reply_fail, NO false escalation
+        # Round-2 Must-Fix #1: platform redelivery while classifier is still running MUST NOT double-reply!
+        replies_before_m1 = len(sent_replies)
+        tg_before_m1 = len(tg_notices)
+        nested_results = []
+
+        def slow_classifier_with_redelivery(_txt, _cat):
+            nested = dm.process_incoming_dm(
+                conn,
+                dm.IncomingDM(platform="fb", external_msg_id="fb-inflight-1", sender_id="FB8001", message_text="請問教會名錄怎麼查？"),
+                ch_cfg,
+                faq_map,
+                lambda _t2, _c2: {"category": "faq", "faq_id": "faq_directory_lookup", "confidence": 0.99},
+                fake_reply,
+                fake_tg,
+                sender_salt=TEST_SALT,
+            )
+            nested_results.append(nested)
+            return {"category": "faq", "faq_id": "faq_directory_lookup", "confidence": 0.95}
+
+        outer_res = dm.process_incoming_dm(
+            conn,
+            dm.IncomingDM(platform="fb", external_msg_id="fb-inflight-1", sender_id="FB8001", message_text="請問教會名錄怎麼查？"),
+            ch_cfg,
+            faq_map,
+            slow_classifier_with_redelivery,
+            fake_reply,
+            fake_tg,
+            sender_salt=TEST_SALT,
+        )
+        assert len(nested_results) == 1
+        assert nested_results[0].duplicate is True and nested_results[0].status == "processing"
+        assert outer_res.duplicate is False and outer_res.status == "auto_replied"
+        assert len(sent_replies) == replies_before_m1 + 1, "Must reply exactly once on in-flight redelivery"
+        assert len(tg_notices) == tg_before_m1, "Must send 0 escalations on in-flight redelivery"
+
+        # Round-2 Must-Fix #2: reply delivered, then Phase B DB UPDATE to auto_replied fails -> redelivery MUST NOT send again; escalates to human!
         conn.execute(
             """
             CREATE TRIGGER trg_test_fail_update
             BEFORE UPDATE ON dm_messages
-            WHEN NEW.external_msg_id = 'fb-dbfail-1'
+            WHEN NEW.external_msg_id = 'fb-dbfail-1' AND NEW.status = 'auto_replied'
             BEGIN
                 SELECT RAISE(ABORT, 'simulated disk full');
             END;
@@ -676,7 +760,11 @@ def test_crash_recovery_failed_retry_and_db_isolation():
         assert db_failed, "DB update error should propagate cleanly"
         assert conn.in_transaction is False, "Transaction must be rolled back on DB update error"
         assert len(sent_replies) == replies_before + 1, "Reply was delivered once"
-        assert len(tg_notices) == tg_before, "Must NOT falsely escalate after reply succeeded"
+        assert len(tg_notices) == tg_before, "Must NOT falsely escalate inside failed Phase B"
+        row_after_fail = conn.execute(
+            "SELECT status, reply_attempted_at, claimed_at FROM dm_messages WHERE external_msg_id='fb-dbfail-1'"
+        ).fetchone()
+        assert row_after_fail["status"] == "replying" and row_after_fail["reply_attempted_at"] != "" and row_after_fail["claimed_at"] == ""
         fail_audits = conn.execute(
             """
             SELECT COUNT(*) FROM dm_audit_logs a
@@ -685,6 +773,151 @@ def test_crash_recovery_failed_retry_and_db_isolation():
             """
         ).fetchone()[0]
         assert fail_audits == 0, "Must NOT log auto_reply_fail when reply actually succeeded"
+
+        # Redelivery after Phase B failure MUST see 'replying' and escalate for human verification (total replies STILL 1!)
+        redeliver_after_dbfail = dm.process_incoming_dm(
+            conn,
+            dm.IncomingDM(platform="fb", external_msg_id="fb-dbfail-1", sender_id="FB7099", message_text="請問教會名錄怎麼查？"),
+            ch_cfg,
+            faq_map,
+            lambda _t, _c: (_ for _ in ()).throw(AssertionError("replying recovery must NOT re-classify")),
+            fake_reply,
+            fake_tg,
+            sender_salt=TEST_SALT,
+        )
+        assert redeliver_after_dbfail.status == "escalated"
+        assert redeliver_after_dbfail.escalation_reason == "reply_attempt_uncertain_verify_delivery"
+        assert len(sent_replies) == replies_before + 1, "Total replies after redelivery MUST stay 1"
+        assert len(tg_notices) == tg_before + 1, "Total notices after redelivery MUST be 1"
+
+        # Round-2 Should-Fix #1a: delayed platform received_at (10 min old) + sweep during classify -> NO race!
+        t_race = datetime.datetime.now(dm.TW_TZ)
+        old_platform_ts = (t_race - datetime.timedelta(minutes=10)).isoformat(timespec="seconds")
+        replies_before_r1 = len(sent_replies)
+        tg_before_r1 = len(tg_notices)
+        sweep_during_cls = []
+
+        def cls_with_concurrent_sweep(_txt, _cat):
+            sweep_during_cls.extend(
+                dm.retry_pending_dms(conn, ch_cfg, fake_tg, stale_received_seconds=300, now=t_race)
+            )
+            return {"category": "faq", "faq_id": "faq_directory_lookup", "confidence": 0.94}
+
+        race_res = dm.process_incoming_dm(
+            conn,
+            dm.IncomingDM(
+                platform="fb",
+                external_msg_id="fb-delayed-race-1",
+                sender_id="FB8101",
+                message_text="請問教會名錄怎麼查？",
+                received_at=old_platform_ts,
+            ),
+            ch_cfg,
+            faq_map,
+            cls_with_concurrent_sweep,
+            fake_reply,
+            fake_tg,
+            sender_salt=TEST_SALT,
+            now=t_race,
+        )
+        assert sweep_during_cls == [], f"Sweep must not steal active worker row: {sweep_during_cls}"
+        assert race_res.status == "auto_replied"
+        assert len(sent_replies) == replies_before_r1 + 1
+        assert len(tg_notices) == tg_before_r1
+
+        # Round-2 Should-Fix #1b: if lease truly expires & sweep takes over, waking worker MUST NOT send reply!
+        replies_before_r2 = len(sent_replies)
+        tg_before_r2 = len(tg_notices)
+
+        def cls_where_lease_expires(_txt, _cat):
+            dm.retry_pending_dms(
+                conn,
+                ch_cfg,
+                fake_tg,
+                stale_received_seconds=300,
+                now=t_race + datetime.timedelta(seconds=400),
+            )
+            return {"category": "faq", "faq_id": "faq_directory_lookup", "confidence": 0.96}
+
+        stolen_res = dm.process_incoming_dm(
+            conn,
+            dm.IncomingDM(platform="fb", external_msg_id="fb-lease-stolen-1", sender_id="FB8102", message_text="請問教會名錄怎麼查？"),
+            ch_cfg,
+            faq_map,
+            cls_where_lease_expires,
+            fake_reply,
+            fake_tg,
+            sender_salt=TEST_SALT,
+            now=t_race,
+        )
+        assert stolen_res.duplicate is True and stolen_res.status == "escalated"
+        assert len(sent_replies) == replies_before_r2, "Worker that lost lease MUST NOT send reply"
+        stolen_notices = [n for n in tg_notices[tg_before_r2:] if n["external_msg_id"] == "fb-lease-stolen-1"]
+        assert len(stolen_notices) == 1, f"Sweep must escalate fb-lease-stolen-1 exactly once: {stolen_notices}"
+
+        # Round-2 Should-Fix #2: failed backoff + dead-letter cap + 50 failed rows MUST NOT starve stuck received row
+        t_cap = datetime.datetime.now(dm.TW_TZ)
+        dead_alerts = []
+        broken_tg = lambda _p: (_ for _ in ()).throw(ConnectionError("tg outage"))
+        dm.process_incoming_dm(
+            conn,
+            dm.IncomingDM(platform="ig", external_msg_id="ig-dead-cap-1", sender_id="IG8201", message_text="請問合作方案？"),
+            ch_cfg,
+            faq_map,
+            lambda _t, _c: {"category": "human", "confidence": 0.9, "reason": "partner"},
+            fake_reply,
+            broken_tg,
+            sender_salt=TEST_SALT,
+            max_retry_attempts=5,
+            dead_letter_alert_fn=dead_alerts.append,
+            now=t_cap,
+        )
+        for step in range(1, 21):
+            dm.retry_pending_dms(
+                conn,
+                ch_cfg,
+                broken_tg,
+                max_retry_attempts=5,
+                dead_letter_alert_fn=dead_alerts.append,
+                now=t_cap + datetime.timedelta(hours=step),
+            )
+        dead_row = conn.execute(
+            "SELECT id, status, retry_attempts FROM dm_messages WHERE external_msg_id='ig-dead-cap-1'"
+        ).fetchone()
+        assert dead_row["status"] == "dead" and dead_row["retry_attempts"] == 5
+        assert len(dead_alerts) == 1 and dead_alerts[0]["alert_type"] == "dm_escalation_dead_letter"
+        audit_cnt_dead = conn.execute(
+            "SELECT COUNT(*) FROM dm_audit_logs WHERE dm_message_id = ?", (dead_row["id"],)
+        ).fetchone()[0]
+        # 1 receive + 1 classify + 5 fail + 4 retry_resume + 1 escalate_dead = 12 (NOT 43!)
+        assert audit_cnt_dead <= 13, f"Unbounded audit growth on dead row: {audit_cnt_dead}"
+
+        # Starvation test: 50 failed rows + 1 stale received row -> stuck received row MUST be processed in max_batch=50!
+        t_starve = t_cap + datetime.timedelta(hours=30)
+        due_ts = (t_starve - datetime.timedelta(minutes=10)).isoformat(timespec="seconds")
+        for idx in range(50):
+            conn.execute(
+                """
+                INSERT INTO dm_messages (
+                    platform, channel_key, external_msg_id, sender_id_hash,
+                    message_text, category, status, retry_attempts, next_retry_at, received_at, updated_at
+                ) VALUES ('fb', 'main', ?, ?, '失敗測試', 'human', 'failed', 1, ?, ?, ?)
+                """,
+                (f"fb-starve-fail-{idx}", f"h_sf_{idx}", due_ts, due_ts, due_ts),
+            )
+        conn.execute(
+            """
+            INSERT INTO dm_messages (
+                platform, channel_key, external_msg_id, sender_id_hash,
+                message_text, category, status, received_at, updated_at
+            ) VALUES ('fb', 'main', 'fb-starve-stuck-51', 'h_stuck51', '卡住的訊息', 'human', 'received', ?, ?)
+            """,
+            (due_ts, due_ts),
+        )
+        starve_swept = dm.retry_pending_dms(conn, ch_cfg, fake_tg, max_batch=50, now=t_starve)
+        assert any(r.external_msg_id == "fb-starve-stuck-51" and r.status == "escalated" for r in starve_swept), (
+            "50 failed rows must NOT starve stuck received row"
+        )
         conn.close()
 
 

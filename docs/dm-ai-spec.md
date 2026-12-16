@@ -32,7 +32,7 @@
    - Meta（FB／IG）：驗證 `GET` 挑戰的 `hub.verify_token`，以及 `POST` 請求的 `X-Hub-Signature-256`（`sha256=<hex>`，轉 UTF-8 bytes 後使用 `hmac.compare_digest` 常數時間比對；遇非 ASCII 字元安全回傳 `False` 而非拋出 `TypeError`）。
    - LINE：驗證 `POST` 請求的 `X-Line-Signature`（`base64(HMAC-SHA256(channel_secret, raw_body))`，轉 UTF-8 bytes 常數時間比對）。
    - 發送者雜湊：`sender_id_hash` 一律以必要環境變數 `DM_SENDER_HASH_SALT` 加鹽後計算 SHA-256，未設定或過短（< 16 字元）時拒絕啟動。
-   - 冪等鍵與中途失敗回復：以 `(platform, external_msg_id)` 建立 `UNIQUE` 約束並於 `BEGIN IMMEDIATE` 交易內收件。已完成狀態（`auto_replied`／`escalated`／`human_replied`／`ignored_spam`）重送時直接回傳既有結果（`duplicate=True`）；若前次於分類／處理中途異常中止（仍停在 `received`）或推播失敗（`failed`），平台重送或排程補掃（`retry_pending_dms()`）會接續完成尚未執行之步驟，避免訊息永久卡住。
+   - 冪等鍵與原子認領回復：以 `(platform, external_msg_id)` 建立 `UNIQUE` 約束並於 `BEGIN IMMEDIATE` 交易內收件。新件以 `status='processing'` 寫入並記租約時間 `claimed_at`、`updated_at`（一律填系統現在時間，不以平台事件時間充當）。已完成狀態（`auto_replied`／`escalated`／`human_replied`／`ignored_spam`／`dead`）或租約未到期之 `processing`/`replying` 重送時一律回傳 `duplicate=True`；僅當原列為未完成且租約已空或逾時，才以原子 `UPDATE ... WHERE id=? AND status=? AND (claimed_at='' OR claimed_at<?)` 認領（`rowcount=1` 才執行）。對外送出自動回覆前先提交 `status='replying'` 與 `reply_attempted_at`，若送出後寫庫失敗或程式中止，重送／補掃見 `replying` 絕不再送出第二次，改轉真人確認對方是否已收到。通知推播失敗（`failed`）依指數退避與 `retry_attempts` 重試，達上限（預設 5 次）改標 `dead` 並透過備援告警回呼通知一次，避免無止境重試或塞住補掃。
 
 2. **安全紅線硬規則預檢（不可被模型覆蓋）**
    - 比對前統一執行 Unicode NFKC 正規化，並於關鍵字與組合規則比對前去除空白與做常見簡繁對照。
@@ -53,7 +53,7 @@
    - 人工審核與回寫：由授權人員檢視並完成對外回覆後，透過 `record_human_reply()` 回寫 `handler_name`、`reply_text`、`status = 'human_replied'`、`replied_at`，並新增一筆 `human_reply` 稽核紀錄。
 
 5. **資料表與不可變稽核（`db/dm_schema.sql`）**
-   - `dm_messages`：紀錄來源平台、外部訊息 ID、加鹽雜湊發送者鍵、分類結果（`faq`/`human`/`spam`）、命中 `faq_id`、是否自動回覆（`auto_replied` 0/1）、實際回覆文、建議回覆、處理人（`handler_name`）、狀態（`received`/`auto_replied`/`escalated`/`human_replied`/`ignored_spam`/`failed`）與時間戳記。
+   - `dm_messages`：紀錄來源平台、外部訊息 ID、加鹽雜湊發送者鍵、分類結果（`faq`/`human`/`spam`）、命中 `faq_id`、是否自動回覆（`auto_replied` 0/1）、實際回覆文、建議回覆、處理人（`handler_name`）、狀態（`received`/`processing`/`replying`/`auto_replied`/`escalated`/`human_replied`/`ignored_spam`/`failed`/`dead`）、租約與重試欄位（`claimed_at`、`reply_attempted_at`、`retry_attempts`、`next_retry_at`）與時間戳記。
    - `dm_audit_logs`：比照 W1 `social_audit_logs`，設 `BEFORE UPDATE`、`BEFORE DELETE` 與 `BEFORE INSERT`（阻擋 `INSERT OR REPLACE` 覆蓋既有 `id`）Trigger 強制 append-only 不可竄改。
 
 ---
