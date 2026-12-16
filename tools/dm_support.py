@@ -29,6 +29,7 @@ VALID_CATEGORIES = ("faq", "human", "spam")
 # 安全紅線硬規則：命中任一條一律強制轉真人（禁止自動回覆）
 _RE_TW_NATIONAL_ID = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][1289]\d{8}(?!\d)")
 _RE_TW_MOBILE = re.compile(r"(?<!\d)09\d{2}[-\s]?\d{3}[-\s]?\d{3}(?!\d)")
+_RE_TW_LANDLINE = re.compile(r"(?<!\d)\(?0[2-8]\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)")
 _RE_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _RE_LONG_ACCT_NUM = re.compile(r"(?<!\d)\d{10,16}(?!\d)")
 _RE_TW_ADDRESS = re.compile(r"[縣市][^，。\s]{1,6}[區鄉鎮市][^，。\s]{1,12}[路街道巷弄]\d+號")
@@ -115,6 +116,23 @@ def hash_sender_id(platform: str, sender_id: str, salt: str = "") -> str:
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
+def redact_pii_for_notice(text: str) -> str:
+    """轉真人外部通知（TG／Discord）去個資遮罩：絕不外送電話、Email、身分證、地址、帳號全文。
+
+    完整原文僅留存於協會自管主機本機 SQLite（dm_messages.message_text）。
+    """
+    if not text:
+        return ""
+    s = text
+    s = _RE_EMAIL.sub("[Email已遮罩]", s)
+    s = _RE_TW_NATIONAL_ID.sub("[身分證已遮罩]", s)
+    s = _RE_TW_MOBILE.sub("[電話已遮罩]", s)
+    s = _RE_TW_LANDLINE.sub("[電話已遮罩]", s)
+    s = _RE_TW_ADDRESS.sub("[地址已遮罩]", s)
+    s = _RE_LONG_ACCT_NUM.sub("[帳號已遮罩]", s)
+    return s
+
+
 def detect_force_human_reasons(text: str) -> List[str]:
     """安全紅線預檢：偵測個資、金額、改資料或明確轉真人請求。"""
     s = (text or "").strip()
@@ -125,6 +143,8 @@ def detect_force_human_reasons(text: str) -> List[str]:
         reasons.append("pii_national_id")
     if _RE_TW_MOBILE.search(s):
         reasons.append("pii_mobile")
+    if _RE_TW_LANDLINE.search(s):
+        reasons.append("pii_landline")
     if _RE_EMAIL.search(s):
         reasons.append("pii_email")
     if _RE_TW_ADDRESS.search(s):
@@ -396,17 +416,20 @@ def process_incoming_dm(
             conn.execute("COMMIT")
 
     if category == "human":
+        redacted_msg = redact_pii_for_notice(dm.message_text)
+        redacted_suggested = redact_pii_for_notice(suggested_reply)
         tg_payload = {
             "dm_message_id": dm_id,
             "platform": dm.platform,
             "channel_key": channel_key,
             "external_msg_id": dm.external_msg_id,
             "sender_id_hash": sender_hash,
-            "sender_label": dm.sender_label,
-            "message_text": dm.message_text,
+            "message_text": redacted_msg,
+            "pii_redacted": (redacted_msg != dm.message_text) or (redacted_suggested != suggested_reply),
             "escalation_reason": escalation_reason,
-            "suggested_reply": suggested_reply,
+            "suggested_reply": redacted_suggested,
             "target": channels_cfg.get("default_escalation_target", "support_desk"),
+            "channels": list(channels_cfg.get("escalation_channels", ["telegram", "discord"])),
         }
         try:
             tg_escalator_fn(tg_payload)

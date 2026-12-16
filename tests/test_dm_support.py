@@ -44,6 +44,11 @@ def test_config_templates():
     ch = dm.load_channels_config(ROOT / "config/dm_channels.example.json")
     assert ch["schema_version"] == 1
     assert set(ch["platforms"].keys()) == {"fb", "ig", "line"}
+    # Phase 1 default: FB + IG enabled, LINE disabled
+    assert ch["platforms"]["fb"]["enabled"] is True
+    assert ch["platforms"]["ig"]["enabled"] is True
+    assert ch["platforms"]["line"]["enabled"] is False
+    assert ch["escalation_channels"] == ["telegram", "discord"]
 
     faq_cfg, faq_map = dm.load_faq_config(ROOT / "config/dm_faq.example.json")
     assert faq_cfg["schema_version"] == 1
@@ -54,6 +59,27 @@ def test_config_templates():
         "points_redemption",
     }
     assert len(faq_map) >= 4
+
+
+def test_pii_redaction_for_escalation_notices():
+    raw = (
+        "我叫王小明，身分證 A123456789，手機 0912-345-678，"
+        "市話 (02)2345-6789，Email user@example.org，"
+        "住在台北市大安區仁愛路100號，帳號 123456789012。"
+    )
+    masked = dm.redact_pii_for_notice(raw)
+    for leaked in ("A123456789", "0912-345-678", "(02)2345-6789", "user@example.org", "仁愛路100號", "123456789012"):
+        assert leaked not in masked, f"PII leaked in escalation notice: {leaked}"
+    assert "[身分證已遮罩]" in masked
+    assert "[電話已遮罩]" in masked
+    assert "[Email已遮罩]" in masked
+    assert "[地址已遮罩]" in masked
+    assert "[帳號已遮罩]" in masked
+
+    # Negative control: normal text and dates must NOT be over-redacted
+    benign = "請問 2026-12-16 奉獻收據預計什麼時候會寄發？共 3 本書。"
+    assert dm.redact_pii_for_notice(benign) == benign
+    assert "pii_landline" in dm.detect_force_human_reasons("教會電話改為 02-2345-6789")
 
 
 def test_webhook_signatures():
@@ -120,6 +146,8 @@ def test_schema_coexistence_and_immutability():
 
 def test_end_to_end_three_platforms_and_safety_guards():
     ch_cfg = dm.load_channels_config(ROOT / "config/dm_channels.example.json")
+    # Enable LINE explicitly in-memory to exercise 3-platform capability (default template keeps LINE false for phase 1)
+    ch_cfg["platforms"]["line"]["enabled"] = True
     _, faq_map = dm.load_faq_config(ROOT / "config/dm_faq.example.json")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -143,7 +171,11 @@ def test_end_to_end_three_platforms_and_safety_guards():
         ]
         for plat, mid, uid, text, expected_fid in faq_cases:
             # Classifier tries to inject a hallucinated reply_text; engine MUST ignore it and use FAQ store text
-            def cls_faq(_txt, _cat, fid=expected_fid):
+            # Also verify classifier receives ONLY message_text + catalog (never sender_id or sender_label)
+            def cls_faq(_txt, _cat, fid=expected_fid, expected_text=text, forbidden_uid=uid):
+                assert _txt == expected_text
+                assert forbidden_uid not in _txt
+                assert "SecretDisplayName" not in _txt
                 return {
                     "category": "faq",
                     "faq_id": fid,
@@ -153,7 +185,13 @@ def test_end_to_end_three_platforms_and_safety_guards():
 
             res = dm.process_incoming_dm(
                 conn,
-                dm.IncomingDM(platform=plat, external_msg_id=mid, sender_id=uid, message_text=text),
+                dm.IncomingDM(
+                    platform=plat,
+                    external_msg_id=mid,
+                    sender_id=uid,
+                    sender_label="SecretDisplayName",
+                    message_text=text,
+                ),
                 ch_cfg,
                 faq_map,
                 cls_faq,
@@ -210,6 +248,21 @@ def test_end_to_end_three_platforms_and_safety_guards():
         assert len(sent_replies) == 3  # no auto-reply sent for human cases
         assert len(tg_notices) == 3
         assert {n["platform"] for n in tg_notices} == {"line", "fb", "ig"}
+        # Verify escalation notices redact PII (phone/email) and omit raw sender_label/sender_id,
+        # while local SQLite dm_messages retains original text on association host
+        for notice in tg_notices:
+            assert "sender_label" not in notice
+            assert "sender_id" not in notice
+            assert "0912-345-678" not in notice["message_text"]
+            assert "user@example.org" not in notice["message_text"]
+            assert notice["channels"] == ["telegram", "discord"]
+        line_notice = next(n for n in tg_notices if n["platform"] == "line")
+        ig_notice = next(n for n in tg_notices if n["platform"] == "ig")
+        assert line_notice["pii_redacted"] is True and "[電話已遮罩]" in line_notice["message_text"]
+        assert ig_notice["pii_redacted"] is True and "[Email已遮罩]" in ig_notice["message_text"]
+        # Local DB keeps original text on host
+        db_line_row = conn.execute("SELECT message_text FROM dm_messages WHERE id = ?", (line_notice["dm_message_id"],)).fetchone()
+        assert "0912-345-678" in db_line_row["message_text"]
 
         # Human reply recording & DB read-back
         target_id = tg_notices[0]["dm_message_id"]
@@ -310,10 +363,11 @@ def test_end_to_end_three_platforms_and_safety_guards():
 
 def main():
     test_config_templates()
+    test_pii_redaction_for_escalation_notices()
     test_webhook_signatures()
     test_schema_coexistence_and_immutability()
     test_end_to_end_three_platforms_and_safety_guards()
-    print("OK: DM AI support tests passed (templates, signatures, triggers, 3-platform E2E & safety guards)")
+    print("OK: DM AI support tests passed (templates, PII redaction, signatures, triggers, 3-platform E2E & safety guards)")
 
 
 if __name__ == "__main__":

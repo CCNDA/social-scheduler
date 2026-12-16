@@ -2,6 +2,7 @@
   "schema_version": 1,
   "min_confidence": 0.75,
   "default_escalation_target": "support_desk",
+  "escalation_channels": ["telegram", "discord"],
   "platforms": {
     "fb": {
       "enabled": true,
@@ -20,11 +21,11 @@
       "access_token_env": "META_PAGE_ACCESS_TOKEN"
     },
     "line": {
-      "enabled": true,
+      "enabled": false,
       "channel_key": "line_oa",
       "channel_secret_env": "LINE_CHANNEL_SECRET",
       "channel_access_token_env": "LINE_CHANNEL_ACCESS_TOKEN",
-      "note": "若第一階段 LINE Webhook 落點尚未就緒，可先將 enabled 設為 false"
+      "note": "第一階段不納入 LINE（預設 false）；後續納入時由既有中繼橋轉送，不可直接覆蓋官方帳號原有 Webhook 網址"
     }
   }
 }
