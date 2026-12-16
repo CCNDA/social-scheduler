@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS dm_audit_logs (
                       'escalate_tg_ok',
                       'escalate_tg_fail',
                       'escalate_dead',
+                      'dead_letter_alert_ok',
+                      'dead_letter_alert_fail',
+                      'dead_letter_alert_missing',
                       'human_reply',
                       'ignore_spam'
                   )),

@@ -17,13 +17,17 @@ import datetime
 import hashlib
 import hmac
 import json
+import logging
 import os
 import pathlib
 import re
 import sqlite3
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("social_scheduler.dm_support")
 
 TW_TZ = datetime.timezone(datetime.timedelta(hours=8))
 VALID_PLATFORMS = ("line", "fb", "ig")
@@ -32,8 +36,9 @@ TERMINAL_STATUSES = ("auto_replied", "escalated", "human_replied", "ignored_spam
 MIN_SENDER_HASH_SALT_LEN = 16
 DEFAULT_REPEAT_COOLDOWN_HOURS = 24.0
 DEFAULT_LEASE_SECONDS = 300
-DEFAULT_MAX_RETRY_ATTEMPTS = 5
+DEFAULT_MAX_RETRY_ATTEMPTS = 10
 DEFAULT_RETRY_BASE_SECONDS = 60
+DEFAULT_RETRY_MAX_SECONDS = 3600
 
 # 常見簡體轉繁體對照（供紅線關鍵字與金額比對前正規化使用，零外部依賴）
 _SIMP_TO_TRAD = str.maketrans({
@@ -51,14 +56,22 @@ _SIMP_TO_TRAD = str.maketrans({
 })
 
 # 安全紅線硬規則（套用於 NFKC 正規化後文字；命中任一條一律強制轉真人）
+_D_ANY = r"[0-9零〇一二三四五六七八九壹貳參肆伍陸柒捌玖贰叁陆]"
 _RE_TW_NATIONAL_ID = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][\s.-]?[1289](?:[\s.-]?\d){8}(?!\d)")
 _RE_TW_MOBILE = re.compile(r"(?<!\d)(?:\+?886[\s.-]?0?|0)9(?:[\s.-]?\d){8}(?!\d)")
-_RE_CN_MOBILE = re.compile(r"[零〇]九(?:[\s.-]?[零〇一二三四五六七八九壹貳參肆伍陸柒捌玖]){8}")
-_RE_CN_LANDLINE = re.compile(r"[零〇][二三四五六七八](?:[\s.-]?[零〇一二三四五六七八九壹貳參肆伍陸柒捌玖]){7,8}")
+_RE_MIXED_MOBILE = re.compile(
+    r"(?<!\d)(?:\+?886[\s.-]?[0零〇]?|[0零〇])[9九玖](?:[\s.-]?" + _D_ANY + r"){8}(?!\d)"
+)
+_RE_CN_MOBILE = re.compile(r"[零〇]九(?:[\s.-]?" + _D_ANY + r"){8}")
+_RE_CN_LANDLINE = re.compile(r"[零〇][二三四五六七八](?:[\s.-]?" + _D_ANY + r"){7,8}")
 _RE_TW_LANDLINE = re.compile(r"(?<!\d)(?:\+?886[\s.-]?0?|\(?0)[2-8]\)?[\s.-]?(?:\d[\s.-]?){6,7}\d(?!\d)")
+_RE_MIXED_LANDLINE = re.compile(
+    r"(?<!\d)(?:\+?886[\s.-]?[0零〇]?|\(?[0零〇])[2-8二三四五六七八]\)?[\s.-]?(?:" + _D_ANY + r"[\s.-]?){6,7}" + _D_ANY + r"(?!\d)"
+)
 _RE_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_EMAIL_LOCAL = r"(?:(?:[A-Za-z0-9._%+-]\s+){1,30}[A-Za-z0-9._%+-]|[A-Za-z0-9._%+-]+)"
 _RE_EMAIL_OBFUSCATED = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+"
+    r"(?<![A-Za-z0-9._%+-])" + _EMAIL_LOCAL +
     r"(?:"
     r"\s*(?:[\[\(\{]\s*at\s*[\]\)\}]|@)\s*[A-Za-z0-9-]+"
     r"(?:\s*(?:\.|[\[\(\{]\s*dot\s*[\]\)\}]|\bdot\b)\s*[A-Za-z0-9-]+)*"
@@ -66,13 +79,14 @@ _RE_EMAIL_OBFUSCATED = re.compile(
     r"|"
     r"\s+at\s+[A-Za-z0-9-]+"
     r"(?:\s*(?:\.|[\[\(\{]\s*dot\s*[\]\)\}]|\s+dot\s+)\s*[A-Za-z0-9-]+)*"
-    r"\s*(?:[\[\(\{]\s*dot\s*[\]\)\}]|\s+dot\s+)\s*[A-Za-z]{2,}"
+    r"\s*(?:\.|[\[\(\{]\s*dot\s*[\]\)\}]|\s+dot\s+)\s*[A-Za-z]{2,}"
     r")(?![A-Za-z0-9])",
     re.I,
 )
 _RE_LONG_ACCT_NUM = re.compile(r"(?<!\d)\d{10,16}(?!\d)")
 _RE_SEG_ACCT_CANDIDATE = re.compile(r"(?<!\d)\d{2,8}(?:[-\s.]\d{2,8}){1,4}(?!\d)")
 _RE_DATE_PREFIX = re.compile(r"^(?:19|20)\d{2}[-.]\d{1,2}[-.]\d{1,2}(?:\s|$)")
+_RE_ISBN_PREFIX = re.compile(r"\bISBN(?:-(?:10|13))?[\s:：-]*$", re.I)
 _ADDR_NUM = r"(?:\d{1,5}|[零〇一二三四五六七八九十百千兩壹貳參肆伍陸柒捌玖拾佰仟]{1,6})"
 _RE_TW_ADDRESS = re.compile(
     r"(?:[\u4e00-\u9fff]{2,3}[縣县市])?"
@@ -85,12 +99,13 @@ _RE_TW_ADDRESS = re.compile(
     r"(?:\s*[之-]?(?:\d{1,3}|[一二三四五六七八九十]{1,3})\s*[樓楼](?:之\d{1,3})?)?"
 )
 _MONEY_VERB = r"(?:奉獻了?|匯款|匯了?|轉帳|轉了?|捐款|捐了?|付了?|繳了?|刷了?|扣了?|退了?)"
+_NON_MONEY_KUAI_NOUN = r"(?!\s*(?:餅|麵包|磚|石|木|肉|地|田|布|蛋糕|肥皂|牌|板|玻璃|皮|鐵|銅|玉|冰|糖|巧克力|土|雲))"
 _RE_MONEY_AMOUNT = re.compile(
-    r"(?:(?:NT\$?|NTD|\$|新台幣|台幣)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:元|塊|萬|千|美元|USD))?)"
-    r"|(?:(?<!\d)\d[\d,]*(?:\.\d+)?\s*(?:萬元|千元|萬塊|千塊|元|塊|美元|USD))"
+    r"(?:(?:NT\$?|NTD|\$|新台幣|台幣)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:元|塊" + _NON_MONEY_KUAI_NOUN + r"|萬|千|美元|USD))?)"
+    r"|(?:(?<!\d)\d[\d,]*(?:\.\d+)?\s*(?:萬元|千元|萬塊|千塊|元|塊" + _NON_MONEY_KUAI_NOUN + r"|美元|USD))"
     r"|(?:" + _MONEY_VERB + r"\s*\d[\d,]*(?:\.\d+)?\s*(?:萬|千))"
     r"|(?:[一二三四五六七八九十百兩壹貳參肆伍陸柒捌玖拾佰]"
-    r"[一二三四五六七八九十百千萬兩零壹貳參肆伍陸柒捌玖拾佰仟]*\s*(?:萬元|千元|萬塊|千塊|元|塊))"
+    r"[一二三四五六七八九十百千萬兩零壹貳參肆伍陸柒捌玖拾佰仟]*\s*(?:萬元|千元|萬塊|千塊|元|塊" + _NON_MONEY_KUAI_NOUN + r"))"
     r"|(?:" + _MONEY_VERB + r"\s*[一二三四五六七八九十百兩壹貳參肆伍陸柒捌玖拾佰]"
     r"[一二三四五六七八九十百千萬兩零壹貳參肆伍陸柒捌玖拾佰仟]*\s*(?:萬|千))",
     re.I,
@@ -115,7 +130,7 @@ _FORCE_HUMAN_KEYWORDS = (
 _FORCE_HUMAN_COMBO_RULES: Tuple[Tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     (
         "combo_modify_data",
-        re.compile(r"(?:(?<!悔)改|更正|修改|變更|更換|更新)"),
+        re.compile(r"(?:(?<!悔)改(?!天|變|善|進|過|邪|編|寫|觀|口|嫁|朝|良|造|建|革|裝)|更正|修改|變更|更換|更新)"),
         re.compile(r"(?:資料|電話|手機|地址|抬頭|名錄|信箱|email|帳號|姓名)", re.I),
     ),
     (
@@ -158,15 +173,18 @@ class DMProcessResult:
 
 
 def _to_tw_iso(dt: datetime.datetime) -> str:
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=TW_TZ)
-    else:
-        dt = dt.astimezone(TW_TZ)
-    return dt.isoformat(timespec="seconds")
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware (naive datetime is not allowed)")
+    return dt.astimezone(TW_TZ).isoformat(timespec="seconds")
+
+
+def _make_claim_token(ref_dt: datetime.datetime) -> str:
+    """產生兼具時間順序比較與唯一性的認領憑證（<+08:00秒級時間>#<16位隨機hex>）。"""
+    return f"{_to_tw_iso(ref_dt)}#{uuid.uuid4().hex[:16]}"
 
 
 def now_tw_iso(now: Optional[datetime.datetime] = None) -> str:
-    return _to_tw_iso(now or datetime.datetime.now(TW_TZ))
+    return _to_tw_iso(now if now is not None else datetime.datetime.now(TW_TZ))
 
 
 def _normalize_text(text: str) -> str:
@@ -229,34 +247,61 @@ def require_sender_hash_salt(
 
 def hash_sender_id(platform: str, sender_id: str, salt: str) -> str:
     """將平台發送者識別碼加鹽做單向 SHA-256 雜湊，避免日誌或報表外露原始平台 UID。"""
-    if not isinstance(salt, str) or len(salt.strip()) < MIN_SENDER_HASH_SALT_LEN:
+    if not isinstance(salt, str):
         raise ValueError(
             f"sender_salt must be at least {MIN_SENDER_HASH_SALT_LEN} characters (set DM_SENDER_HASH_SALT)"
         )
-    raw = f"{platform}:{salt}:{sender_id}".encode("utf-8")
+    clean_salt = salt.strip()
+    if len(clean_salt) < MIN_SENDER_HASH_SALT_LEN:
+        raise ValueError(
+            f"sender_salt must be at least {MIN_SENDER_HASH_SALT_LEN} characters (set DM_SENDER_HASH_SALT)"
+        )
+    raw = f"{platform}:{clean_salt}:{sender_id}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _is_preceded_by_isbn(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 20):start]
+    return _RE_ISBN_PREFIX.search(prefix) is not None
 
 
 def _is_segmented_account_token(token: str) -> bool:
     if _RE_DATE_PREFIX.match(token):
         return False
     seps = set(re.findall(r"[-\s.]", token))
-    if len(seps) > 1:
+    if len(seps) > 1 and not seps.issubset({"-", " "}):
         return False
     digits = re.sub(r"\D", "", token)
     return 10 <= len(digits) <= 16
 
 
+def _replace_long_accounts(text: str, repl: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        if _is_preceded_by_isbn(text, match.start()):
+            return match.group(0)
+        return repl
+    return _RE_LONG_ACCT_NUM.sub(_sub, text)
+
+
+def _has_long_account(text: str) -> bool:
+    for match in _RE_LONG_ACCT_NUM.finditer(text):
+        if not _is_preceded_by_isbn(text, match.start()):
+            return True
+    return False
+
+
 def _replace_segmented_accounts(text: str, repl: str) -> str:
     def _sub(match: re.Match[str]) -> str:
         tok = match.group(0)
+        if _is_preceded_by_isbn(text, match.start()):
+            return tok
         return repl if _is_segmented_account_token(tok) else tok
     return _RE_SEG_ACCT_CANDIDATE.sub(_sub, text)
 
 
 def _has_segmented_account(text: str) -> bool:
     for match in _RE_SEG_ACCT_CANDIDATE.finditer(text):
-        if _is_segmented_account_token(match.group(0)):
+        if not _is_preceded_by_isbn(text, match.start()) and _is_segmented_account_token(match.group(0)):
             return True
     return False
 
@@ -269,15 +314,17 @@ def redact_pii_for_notice(text: str) -> str:
     if not text:
         return ""
     s = _normalize_text(text)
-    s = _RE_EMAIL.sub("[Email已遮罩]", s)
     s = _RE_EMAIL_OBFUSCATED.sub("[Email已遮罩]", s)
+    s = _RE_EMAIL.sub("[Email已遮罩]", s)
     s = _RE_TW_NATIONAL_ID.sub("[身分證已遮罩]", s)
+    s = _RE_MIXED_MOBILE.sub("[電話已遮罩]", s)
     s = _RE_TW_MOBILE.sub("[電話已遮罩]", s)
     s = _RE_CN_MOBILE.sub("[電話已遮罩]", s)
+    s = _RE_MIXED_LANDLINE.sub("[電話已遮罩]", s)
     s = _RE_TW_LANDLINE.sub("[電話已遮罩]", s)
     s = _RE_CN_LANDLINE.sub("[電話已遮罩]", s)
     s = _RE_TW_ADDRESS.sub("[地址已遮罩]", s)
-    s = _RE_LONG_ACCT_NUM.sub("[帳號已遮罩]", s)
+    s = _replace_long_accounts(s, "[帳號已遮罩]")
     s = _replace_segmented_accounts(s, "[帳號已遮罩]")
     return s
 
@@ -304,17 +351,17 @@ def detect_force_human_reasons(text: str) -> List[str]:
     reasons: List[str] = []
     if _RE_TW_NATIONAL_ID.search(s):
         reasons.append("pii_national_id")
-    if _RE_TW_MOBILE.search(s) or _RE_CN_MOBILE.search(trad):
+    if _RE_MIXED_MOBILE.search(trad) or _RE_TW_MOBILE.search(s) or _RE_CN_MOBILE.search(trad):
         reasons.append("pii_mobile")
-    if _RE_TW_LANDLINE.search(s) or _RE_CN_LANDLINE.search(trad):
+    if _RE_MIXED_LANDLINE.search(trad) or _RE_TW_LANDLINE.search(s) or _RE_CN_LANDLINE.search(trad):
         reasons.append("pii_landline")
-    if _RE_EMAIL.search(s) or _RE_EMAIL_OBFUSCATED.search(s):
+    if _RE_EMAIL_OBFUSCATED.search(s) or _RE_EMAIL.search(s):
         reasons.append("pii_email")
     if _RE_TW_ADDRESS.search(trad):
         reasons.append("pii_address")
-    # 帳號檢查先排除已比對到的電話號碼，避免電話誤報成帳號
+    # 帳號檢查先排除已比對到的電話號碼，避免電話誤報成帳號（ISBN 於帳號比對內排除）
     s_no_phone = _RE_TW_LANDLINE.sub(" ", _RE_TW_MOBILE.sub(" ", s))
-    if _RE_LONG_ACCT_NUM.search(s_no_phone) or _has_segmented_account(s_no_phone):
+    if _has_long_account(s_no_phone) or _has_segmented_account(s_no_phone):
         reasons.append("pii_account_number")
     if _RE_MONEY_AMOUNT.search(trad):
         reasons.append("money_amount_mentioned")
@@ -617,7 +664,7 @@ def _deliver_human_escalation(
     if is_dead:
         next_retry_s = ""
     else:
-        delay_sec = min(3600, max(1, int(retry_base_seconds)) * (2 ** (new_attempts - 1)))
+        delay_sec = min(DEFAULT_RETRY_MAX_SECONDS, max(1, int(retry_base_seconds)) * (2 ** (new_attempts - 1)))
         next_retry_s = _to_tw_iso(eff_dt + datetime.timedelta(seconds=delay_sec))
 
     conn.execute("BEGIN IMMEDIATE")
@@ -672,15 +719,69 @@ def _deliver_human_escalation(
             conn.execute("ROLLBACK")
         raise
 
-    if is_dead and dead_letter_alert_fn is not None:
-        alert_payload = dict(tg_payload)
-        alert_payload["alert_type"] = "dm_escalation_dead_letter"
-        alert_payload["retry_attempts"] = new_attempts
-        alert_payload["escalation_reason"] = stored_reason
-        try:
-            dead_letter_alert_fn(alert_payload)
-        except Exception:
-            pass
+    if is_dead:
+        if dead_letter_alert_fn is None:
+            logger.critical(
+                "DM escalation entered dead-letter without dead_letter_alert_fn configured "
+                "(dm_id=%s platform=%s external_msg_id=%s attempts=%s reason=%s)",
+                dm_id,
+                platform,
+                external_msg_id,
+                new_attempts,
+                stored_reason,
+            )
+            try:
+                _tx_audit(
+                    conn,
+                    dm_id,
+                    "system",
+                    "dead_letter_alert_missing",
+                    f"no dead_letter_alert_fn configured attempts={new_attempts}",
+                    now_s,
+                )
+            except Exception:
+                logger.exception("Failed to write dead_letter_alert_missing audit (dm_id=%s)", dm_id)
+        else:
+            alert_payload = dict(tg_payload)
+            alert_payload["alert_type"] = "dm_escalation_dead_letter"
+            alert_payload["retry_attempts"] = new_attempts
+            alert_payload["escalation_reason"] = stored_reason
+            try:
+                dead_letter_alert_fn(alert_payload)
+            except Exception as exc:
+                safe_alert_err = _sanitize_model_text(f"{type(exc).__name__}:{exc}", max_len=200)
+                logger.error(
+                    "DM dead_letter_alert_fn failed (dm_id=%s platform=%s external_msg_id=%s attempts=%s): %s",
+                    dm_id,
+                    platform,
+                    external_msg_id,
+                    new_attempts,
+                    safe_alert_err,
+                    exc_info=True,
+                )
+                try:
+                    _tx_audit(
+                        conn,
+                        dm_id,
+                        "system",
+                        "dead_letter_alert_fail",
+                        f"attempts={new_attempts} error={safe_alert_err}",
+                        now_s,
+                    )
+                except Exception:
+                    logger.exception("Failed to write dead_letter_alert_fail audit (dm_id=%s)", dm_id)
+            else:
+                try:
+                    _tx_audit(
+                        conn,
+                        dm_id,
+                        "system",
+                        "dead_letter_alert_ok",
+                        f"attempts={new_attempts}",
+                        now_s,
+                    )
+                except Exception:
+                    logger.exception("Failed to write dead_letter_alert_ok audit (dm_id=%s)", dm_id)
 
     return next_status, stored_reason, True
 
@@ -701,7 +802,12 @@ def process_incoming_dm(
     dead_letter_alert_fn: Optional[Callable[[Dict[str, Any]], None]] = None,
     now: Optional[datetime.datetime] = None,
 ) -> DMProcessResult:
-    """處理單則私訊完整生命週期（驗啟用 → 原子認領寫入 → 硬規則預檢 → 分類路由 → 預先標 replying 再送出 → 稽核）。"""
+    """處理單則私訊完整生命週期（驗啟用 → 原子認領寫入 → 硬規則預檢 → 分類路由 → 預先標 replying 再送出 → 稽核）。
+
+    注意：
+    - 傳入之 now 必須為帶時區（timezone-aware）的 datetime，否則拋出 ValueError。
+    - 三個外部呼叫（classifier_fn、reply_sender_fn、tg_escalator_fn）皆須於呼叫端設定遠小於 lease_seconds 的逾時。
+    """
     if dm.platform not in VALID_PLATFORMS:
         raise ValueError(f"Unsupported platform: {dm.platform!r}")
     if not dm.external_msg_id.strip():
@@ -713,15 +819,15 @@ def process_incoming_dm(
     if not plat_cfg.get("enabled", False):
         raise PermissionError(f"Platform {dm.platform} is disabled in dm_channels config")
 
-    resolved_salt = sender_salt if sender_salt is not None else os.environ.get("DM_SENDER_HASH_SALT", "")
+    resolved_salt = (sender_salt if sender_salt is not None else os.environ.get("DM_SENDER_HASH_SALT", "")).strip()
     sender_hash = hash_sender_id(dm.platform, dm.sender_id, salt=resolved_salt)
 
     channel_key = dm.channel_key or plat_cfg.get("channel_key", "")
-    ref_dt = now or datetime.datetime.now(TW_TZ)
+    ref_dt = now if now is not None else datetime.datetime.now(TW_TZ)
     now_s = _to_tw_iso(ref_dt)
     lease_cutoff_s = _to_tw_iso(ref_dt - datetime.timedelta(seconds=lease_seconds))
     received_s = dm.received_at or now_s
-    claim_token = now_s
+    claim_token = _make_claim_token(ref_dt)
     min_conf = float(channels_cfg.get("min_confidence", 0.75))
     cooldown_hours = float(channels_cfg.get("repeat_auto_reply_cooldown_hours", DEFAULT_REPEAT_COOLDOWN_HOURS))
     eff_max_retries = (
@@ -1135,8 +1241,11 @@ def retry_pending_dms(
     dead_letter_alert_fn: Optional[Callable[[Dict[str, Any]], None]] = None,
     now: Optional[datetime.datetime] = None,
 ) -> List[DMProcessResult]:
-    """補掃排程：於 SQL 層直接篩選到期 failed 與逾時 received／processing／replying，原子認領後安全轉真人。"""
-    ref_dt = now or datetime.datetime.now(TW_TZ)
+    """補掃排程：於 SQL 層直接篩選到期 failed 與逾時 received／processing／replying，原子認領後安全轉真人。
+
+    注意：now 須為帶時區 datetime（否則拋 ValueError）；tg_escalator_fn 逾時須遠小於 lease_seconds。
+    """
+    ref_dt = now if now is not None else datetime.datetime.now(TW_TZ)
     now_s = _to_tw_iso(ref_dt)
     eff_lease = stale_received_seconds if lease_seconds is None else lease_seconds
     stale_cutoff_s = _to_tw_iso(ref_dt - datetime.timedelta(seconds=stale_received_seconds))
@@ -1173,7 +1282,7 @@ def retry_pending_dms(
     for row in rows:
         dm_id = int(row["id"])
         row_status = str(row["status"])
-        sweep_claim = now_s
+        sweep_claim = _make_claim_token(ref_dt)
         claimed_status = "replying" if row_status == "replying" else "processing"
 
         conn.execute("BEGIN IMMEDIATE")

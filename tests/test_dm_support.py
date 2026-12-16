@@ -18,6 +18,8 @@ import base64
 import datetime
 import hashlib
 import hmac
+import logging
+import os
 import pathlib
 import re
 import sqlite3
@@ -50,6 +52,9 @@ def test_config_templates_and_open_source_hygiene():
     assert ch["platforms"]["line"]["enabled"] is False
     assert ch["escalation_channels"] == ["telegram", "discord"]
     assert ch["repeat_auto_reply_cooldown_hours"] == 24
+    assert ch["max_escalation_retries"] == 10
+    assert dm.DEFAULT_MAX_RETRY_ATTEMPTS == 10
+    assert dm.DEFAULT_RETRY_MAX_SECONDS == 3600
 
     faq_cfg, faq_map = dm.load_faq_config(ROOT / "config/dm_faq.example.json")
     assert faq_cfg["schema_version"] == 1
@@ -130,6 +135,11 @@ def test_pii_redaction_and_hard_guards_nfkc_keywords_money():
         ("身分證 A 123 456 789", "pii_national_id", "A 123 456 789", "[身分證已遮罩]"),
         ("住在台北市信義區松仁路一百號", "pii_address", "松仁路一百號", "[地址已遮罩]"),
         ("郵局帳號 0001234-0123456", "pii_account_number", "0001234-0123456", "[帳號已遮罩]"),
+        # Round-3 Low #4: at+real-dot email, mixed Arabic/Chinese mobile, mixed-sep account, spaced local-part email
+        ("聯絡 user at example.org", "pii_email", "user at example.org", "[Email已遮罩]"),
+        ("手機 09一二三四五六七八", "pii_mobile", "09一二三四五六七八", "[電話已遮罩]"),
+        ("帳號 0001234-012 3456", "pii_account_number", "0001234-012 3456", "[帳號已遮罩]"),
+        ("信箱 u s e r @ example.org", "pii_email", "u s e", "[Email已遮罩]"),
     ]
     for sample, expected_reason, forbidden_out, expected_mask in bypass_pii_cases:
         reasons = dm.detect_force_human_reasons(sample)
@@ -137,6 +147,7 @@ def test_pii_redaction_and_hard_guards_nfkc_keywords_money():
         red = dm.redact_pii_for_notice(sample)
         assert forbidden_out not in red, f"Redaction leaked {forbidden_out!r} in {red!r}"
         assert expected_mask in red, f"Expected mask {expected_mask!r} missing in {red!r}"
+    assert dm.redact_pii_for_notice("信箱 u s e r @ example.org") == "信箱 [Email已遮罩]"
 
     # Should-Fix #1: spaced, Simplified Chinese, and synonym/combo keywords
     keyword_bypass_cases = [
@@ -183,6 +194,11 @@ def test_pii_redaction_and_hard_guards_nfkc_keywords_money():
         "兩千年前耶穌說的話",
         "一萬年太久",
         "悔改的資料哪裡找",
+        "五塊餅兩條魚",
+        "改天再問資料",
+        "改變我生命的經文資料",
+        "ISBN 978-986-123-456-7",
+        "ISBN-13: 9789861234567",
         "2026/12/16 的約翰福音3:16 讀經進度",
     ]
     for benign in benign_cases:
@@ -921,6 +937,216 @@ def test_crash_recovery_failed_retry_and_db_isolation():
         conn.close()
 
 
+def test_round3_dead_letter_window_alerts_timezone_and_claim_token():
+    ch_cfg = dm.load_channels_config(ROOT / "config/dm_channels.example.json")
+    _, faq_map = dm.load_faq_config(ROOT / "config/dm_faq.example.json")
+
+    class _ListHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    # Low #2: naive datetime MUST raise ValueError; UTC aware converts to +08:00
+    naive_dt = datetime.datetime(2026, 12, 16, 10, 0, 0)
+    utc_dt = datetime.datetime(2026, 12, 16, 2, 0, 0, tzinfo=datetime.timezone.utc)
+    assert dm.now_tw_iso(utc_dt) == "2026-12-16T10:00:00+08:00"
+    naive_rejected = False
+    try:
+        dm.now_tw_iso(naive_dt)
+    except ValueError:
+        naive_rejected = True
+    assert naive_rejected, "now_tw_iso must reject naive datetime"
+
+    # Low #3: claim token is unique within the same second while preserving exact lexicographic lease comparison
+    t0 = datetime.datetime(2026, 12, 16, 10, 0, 0, tzinfo=dm.TW_TZ)
+    tok_a = dm._make_claim_token(t0)
+    tok_b = dm._make_claim_token(t0)
+    assert tok_a != tok_b, "Claim tokens within the same second must be unique"
+    cutoff_same = dm.now_tw_iso(t0)
+    cutoff_after = dm.now_tw_iso(t0 + datetime.timedelta(seconds=1))
+    cutoff_before = dm.now_tw_iso(t0 - datetime.timedelta(seconds=1))
+    assert (tok_a < cutoff_after) is True
+    assert (tok_a < cutoff_same) is False
+    assert (tok_a < cutoff_before) is False
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = pathlib.Path(tmp) / "social.sqlite"
+        conn = dm.open_dm_db(db_path, ROOT / "db/dm_schema.sql")
+        fake_reply = lambda _p, _u, _t: None
+        fake_tg = lambda _p: None
+        broken_tg = lambda _p: (_ for _ in ()).throw(ConnectionError("tg outage"))
+
+        # Low #2 on process_incoming_dm and retry_pending_dms
+        for call in (
+            lambda: dm.process_incoming_dm(
+                conn,
+                dm.IncomingDM(platform="fb", external_msg_id="fb-naive-1", sender_id="FB9", message_text="hi"),
+                ch_cfg,
+                faq_map,
+                lambda _t, _c: {"category": "human", "confidence": 0.9},
+                fake_reply,
+                fake_tg,
+                sender_salt=TEST_SALT,
+                now=naive_dt,
+            ),
+            lambda: dm.retry_pending_dms(conn, ch_cfg, fake_tg, now=naive_dt),
+        ):
+            raised = False
+            try:
+                call()
+            except ValueError:
+                raised = True
+            assert raised, "Core entrypoints must reject naive now datetime"
+
+        # Round-3 Should-Fix #1a: default retry policy (10 attempts, 60s -> 3600s cap) lasts > 4 hours on 5-min sweeps
+        alerts_default = []
+        dm.process_incoming_dm(
+            conn,
+            dm.IncomingDM(platform="fb", external_msg_id="fb-default-window-1", sender_id="FB9001", message_text="合作詢問"),
+            ch_cfg,
+            faq_map,
+            lambda _t, _c: {"category": "human", "confidence": 0.9, "reason": "partner"},
+            fake_reply,
+            broken_tg,
+            sender_salt=TEST_SALT,
+            dead_letter_alert_fn=alerts_default.append,
+            now=t0,
+        )
+        # 5-minute sweeps for 3 hours (t+5m .. t+180m): MUST still be 'failed', NOT dead at 25 min!
+        for mins in range(5, 185, 5):
+            dm.retry_pending_dms(
+                conn,
+                ch_cfg,
+                broken_tg,
+                dead_letter_alert_fn=alerts_default.append,
+                now=t0 + datetime.timedelta(minutes=mins),
+            )
+        row_3h = conn.execute(
+            "SELECT status, retry_attempts FROM dm_messages WHERE external_msg_id='fb-default-window-1'"
+        ).fetchone()
+        assert row_3h["status"] == "failed", f"Default policy went dead too early at 3h: {dict(row_3h)}"
+        assert row_3h["retry_attempts"] < 10
+        assert len(alerts_default) == 0
+
+        # Continue 5-minute sweeps up to 6 hours -> reaches 10th failure and transitions to dead once
+        for mins in range(185, 365, 5):
+            dm.retry_pending_dms(
+                conn,
+                ch_cfg,
+                broken_tg,
+                dead_letter_alert_fn=alerts_default.append,
+                now=t0 + datetime.timedelta(minutes=mins),
+            )
+        row_6h = conn.execute(
+            "SELECT id, status, retry_attempts FROM dm_messages WHERE external_msg_id='fb-default-window-1'"
+        ).fetchone()
+        assert row_6h["status"] == "dead" and row_6h["retry_attempts"] == 10
+        assert len(alerts_default) == 1
+        ok_audits = conn.execute(
+            "SELECT COUNT(*) FROM dm_audit_logs WHERE dm_message_id=? AND action='dead_letter_alert_ok'",
+            (row_6h["id"],),
+        ).fetchone()[0]
+        assert ok_audits == 1
+
+        # Round-3 Should-Fix #1b: missing dead_letter_alert_fn MUST emit CRITICAL log + dead_letter_alert_missing audit
+        handler = _ListHandler()
+        dm.logger.addHandler(handler)
+        prev_level = dm.logger.level
+        dm.logger.setLevel(logging.DEBUG)
+        try:
+            res_no_alert = dm.process_incoming_dm(
+                conn,
+                dm.IncomingDM(platform="fb", external_msg_id="fb-dead-noalert-1", sender_id="FB9002", message_text="請幫我查一下 0912-345-678"),
+                ch_cfg,
+                faq_map,
+                lambda _t, _c: {"category": "human", "confidence": 0.9},
+                fake_reply,
+                broken_tg,
+                sender_salt=TEST_SALT,
+                max_retry_attempts=1,
+                dead_letter_alert_fn=None,
+                now=t0,
+            )
+            assert res_no_alert.status == "dead"
+            crit_msgs = [r.getMessage() for r in handler.records if r.levelno == logging.CRITICAL]
+            assert any("fb-dead-noalert-1" in m and "dead_letter_alert_fn" in m for m in crit_msgs), (
+                f"Expected CRITICAL log when dead_letter_alert_fn is missing, got: {crit_msgs}"
+            )
+            assert all("0912-345-678" not in m for m in crit_msgs), "PII leaked into CRITICAL log"
+            missing_audits = conn.execute(
+                "SELECT COUNT(*) FROM dm_audit_logs WHERE dm_message_id=? AND action='dead_letter_alert_missing'",
+                (res_no_alert.dm_message_id,),
+            ).fetchone()[0]
+            assert missing_audits == 1
+
+            # Round-3 Should-Fix #1c: failing dead_letter_alert_fn MUST emit ERROR log + dead_letter_alert_fail audit (never swallow silently)
+            handler.records.clear()
+
+            def failing_alert(_payload: dict) -> None:
+                raise RuntimeError("backup alert 503 phone 0912-345-678")
+
+            res_fail_alert = dm.process_incoming_dm(
+                conn,
+                dm.IncomingDM(platform="ig", external_msg_id="ig-dead-failalert-1", sender_id="IG9003", message_text="合作詢問"),
+                ch_cfg,
+                faq_map,
+                lambda _t, _c: {"category": "human", "confidence": 0.9, "reason": "partner"},
+                fake_reply,
+                broken_tg,
+                sender_salt=TEST_SALT,
+                max_retry_attempts=1,
+                dead_letter_alert_fn=failing_alert,
+                now=t0,
+            )
+            assert res_fail_alert.status == "dead"
+            err_msgs = [r.getMessage() for r in handler.records if r.levelno == logging.ERROR]
+            assert any("ig-dead-failalert-1" in m and "RuntimeError" in m for m in err_msgs), (
+                f"Expected ERROR log when dead_letter_alert_fn fails, got: {err_msgs}"
+            )
+            assert all("0912-345-678" not in m for m in err_msgs), "PII leaked into ERROR log"
+            fail_audit = conn.execute(
+                "SELECT detail FROM dm_audit_logs WHERE dm_message_id=? AND action='dead_letter_alert_fail'",
+                (res_fail_alert.dm_message_id,),
+            ).fetchone()
+            assert fail_audit is not None and "RuntimeError" in fail_audit["detail"]
+            assert "0912-345-678" not in fail_audit["detail"]
+        finally:
+            dm.logger.removeHandler(handler)
+            dm.logger.setLevel(prev_level)
+
+        # Low #5b: trailing newline/whitespace in DM_SENDER_HASH_SALT yields identical hash between require_sender_hash_salt & process_incoming_dm
+        old_env_salt = os.environ.get("DM_SENDER_HASH_SALT")
+        try:
+            os.environ["DM_SENDER_HASH_SALT"] = f"  {TEST_SALT}\n"
+            req_salt = dm.require_sender_hash_salt()
+            expected_hash = dm.hash_sender_id("fb", "U_ENV_TRIM_1", salt=req_salt)
+            env_res = dm.process_incoming_dm(
+                conn,
+                dm.IncomingDM(platform="fb", external_msg_id="fb-env-trim-1", sender_id="U_ENV_TRIM_1", message_text="請問合作方案？"),
+                ch_cfg,
+                faq_map,
+                lambda _t, _c: {"category": "human", "confidence": 0.9, "reason": "partner"},
+                fake_reply,
+                fake_tg,
+                sender_salt=None,
+                now=t0,
+            )
+            stored_hash = conn.execute(
+                "SELECT sender_id_hash FROM dm_messages WHERE id=?", (env_res.dm_message_id,)
+            ).fetchone()["sender_id_hash"]
+            assert stored_hash == expected_hash, f"Salt whitespace mismatch: {stored_hash!r} != {expected_hash!r}"
+        finally:
+            if old_env_salt is None:
+                os.environ.pop("DM_SENDER_HASH_SALT", None)
+            else:
+                os.environ["DM_SENDER_HASH_SALT"] = old_env_salt
+
+        conn.close()
+
+
 def main():
     test_config_templates_and_open_source_hygiene()
     test_sender_hash_salt_required()
@@ -929,6 +1155,7 @@ def main():
     test_schema_coexistence_and_immutability()
     test_end_to_end_three_platforms_and_safety_guards()
     test_crash_recovery_failed_retry_and_db_isolation()
+    test_round3_dead_letter_window_alerts_timezone_and_claim_token()
     print(
         "OK: DM AI support tests passed "
         "(templates, zero-internal-info, salted hash, NFKC/PII/money/keyword guards, "
