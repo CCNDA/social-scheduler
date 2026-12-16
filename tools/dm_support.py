@@ -746,18 +746,20 @@ def _deliver_human_escalation(
             alert_payload["alert_type"] = "dm_escalation_dead_letter"
             alert_payload["retry_attempts"] = new_attempts
             alert_payload["escalation_reason"] = stored_reason
+            alert_err_type = ""
             try:
                 dead_letter_alert_fn(alert_payload)
             except Exception as exc:
-                safe_alert_err = _sanitize_model_text(f"{type(exc).__name__}:{exc}", max_len=200)
+                alert_err_type = type(exc).__name__
+
+            if alert_err_type:
                 logger.error(
-                    "DM dead_letter_alert_fn failed (dm_id=%s platform=%s external_msg_id=%s attempts=%s): %s",
+                    "DM dead_letter_alert_fn failed (dm_id=%s platform=%s external_msg_id=%s attempts=%s error_type=%s)",
                     dm_id,
                     platform,
                     external_msg_id,
                     new_attempts,
-                    safe_alert_err,
-                    exc_info=True,
+                    alert_err_type,
                 )
                 try:
                     _tx_audit(
@@ -765,11 +767,15 @@ def _deliver_human_escalation(
                         dm_id,
                         "system",
                         "dead_letter_alert_fail",
-                        f"attempts={new_attempts} error={safe_alert_err}",
+                        f"attempts={new_attempts} error={alert_err_type}",
                         now_s,
                     )
-                except Exception:
-                    logger.exception("Failed to write dead_letter_alert_fail audit (dm_id=%s)", dm_id)
+                except Exception as audit_exc:
+                    logger.error(
+                        "Failed to write dead_letter_alert_fail audit (dm_id=%s error_type=%s)",
+                        dm_id,
+                        type(audit_exc).__name__,
+                    )
             else:
                 try:
                     _tx_audit(

@@ -1147,6 +1147,104 @@ def test_round3_dead_letter_window_alerts_timezone_and_claim_token():
         conn.close()
 
 
+def test_round4_dead_letter_alert_fail_redacts_secrets():
+    """Round-4 Should-Fix #1: dead_letter_alert_fail logs & audit MUST record only exception class name (no exc_info, no URL/token leak)."""
+    ch_cfg = dm.load_channels_config(ROOT / "config/dm_channels.example.json")
+    _, faq_map = dm.load_faq_config(ROOT / "config/dm_faq.example.json")
+    t0 = datetime.datetime(2026, 12, 16, 22, 30, 0, tzinfo=dm.TW_TZ)
+
+    class _CaptureHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    fake_tg_secret = "FAKE_TG_TOKEN_SECRET_9x8y7z"
+    fake_tg_url = f"https://api.telegram.org/bot1000200030:{fake_tg_secret}/sendMessage"
+    fake_dc_secret = "FAKE_DISCORD_WEBHOOK_SECRET_AbCdEf"
+    fake_dc_url = f"https://discord.com/api/webhooks/999888777/{fake_dc_secret}"
+
+    cases = [
+        (
+            "tg-secret-leak-1",
+            ConnectionError(f"HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: {fake_tg_url}"),
+            [fake_tg_secret, fake_tg_url, "sendMessage", "api.telegram.org"],
+        ),
+        (
+            "dc-secret-leak-1",
+            ConnectionError(f"POST {fake_dc_url} failed with HTTP 502"),
+            [fake_dc_secret, fake_dc_url, "/api/webhooks/", "discord.com"],
+        ),
+    ]
+
+    formatter = logging.Formatter("%(levelname)s:%(name)s:%(message)s")
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = pathlib.Path(tmp) / "social.sqlite"
+        conn = dm.open_dm_db(db_path, ROOT / "db/dm_schema.sql")
+        fake_reply = lambda _p, _u, _t: None
+        broken_tg = lambda _p: (_ for _ in ()).throw(ConnectionError("primary escalation outage"))
+
+        handler = _CaptureHandler()
+        dm.logger.addHandler(handler)
+        prev_level = dm.logger.level
+        dm.logger.setLevel(logging.DEBUG)
+        try:
+            for ext_id, alert_exc, forbidden_tokens in cases:
+                handler.records.clear()
+
+                def _raise_alert(_payload: dict, exc: Exception = alert_exc) -> None:
+                    raise exc
+
+                res = dm.process_incoming_dm(
+                    conn,
+                    dm.IncomingDM(platform="fb", external_msg_id=ext_id, sender_id=f"U_{ext_id}", message_text="合作詢問"),
+                    ch_cfg,
+                    faq_map,
+                    lambda _t, _c: {"category": "human", "confidence": 0.9, "reason": "partner"},
+                    fake_reply,
+                    broken_tg,
+                    sender_salt=TEST_SALT,
+                    max_retry_attempts=1,
+                    dead_letter_alert_fn=_raise_alert,
+                    now=t0,
+                )
+                assert res.status == "dead"
+
+                err_records = [r for r in handler.records if r.levelno == logging.ERROR]
+                assert len(err_records) == 1, f"Expected 1 ERROR log for {ext_id}, got {len(err_records)}"
+                assert err_records[0].exc_info is None, "dead_letter_alert_fail ERROR log must NOT attach exc_info/traceback"
+
+                formatted_logs = "\n".join(formatter.format(r) for r in handler.records)
+                assert ext_id in formatted_logs and "ConnectionError" in formatted_logs
+
+                audit_rows = conn.execute(
+                    "SELECT action, detail FROM dm_audit_logs WHERE dm_message_id = ?",
+                    (res.dm_message_id,),
+                ).fetchall()
+                fail_rows = [r for r in audit_rows if r["action"] == "dead_letter_alert_fail"]
+                assert len(fail_rows) == 1
+                assert fail_rows[0]["detail"] == "attempts=1 error=ConnectionError", (
+                    f"Unexpected dead_letter_alert_fail detail: {fail_rows[0]['detail']!r}"
+                )
+
+                all_audit_text = "\n".join(str(r["detail"]) for r in audit_rows)
+                msg_row = conn.execute(
+                    "SELECT escalation_reason FROM dm_messages WHERE id = ?",
+                    (res.dm_message_id,),
+                ).fetchone()
+                combined_surfaces = f"{formatted_logs}\n{all_audit_text}\n{msg_row['escalation_reason']}"
+                for secret in forbidden_tokens:
+                    assert secret not in combined_surfaces, (
+                        f"Secret/URL fragment {secret!r} leaked into logs or audit for {ext_id}: {combined_surfaces!r}"
+                    )
+        finally:
+            dm.logger.removeHandler(handler)
+            dm.logger.setLevel(prev_level)
+            conn.close()
+
+
 def main():
     test_config_templates_and_open_source_hygiene()
     test_sender_hash_salt_required()
@@ -1156,6 +1254,7 @@ def main():
     test_end_to_end_three_platforms_and_safety_guards()
     test_crash_recovery_failed_retry_and_db_isolation()
     test_round3_dead_letter_window_alerts_timezone_and_claim_token()
+    test_round4_dead_letter_alert_fail_redacts_secrets()
     print(
         "OK: DM AI support tests passed "
         "(templates, zero-internal-info, salted hash, NFKC/PII/money/keyword guards, "
