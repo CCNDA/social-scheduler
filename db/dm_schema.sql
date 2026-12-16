@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS dm_audit_logs (
     actor         TEXT    NOT NULL,
     action        TEXT    NOT NULL CHECK (action IN (
                       'receive',
+                      'retry_resume',
                       'classify',
                       'force_human_guard',
                       'auto_reply_ok',
@@ -82,4 +83,11 @@ CREATE TRIGGER IF NOT EXISTS trg_dm_audit_logs_no_delete
 BEFORE DELETE ON dm_audit_logs
 BEGIN
     SELECT RAISE(ABORT, 'dm_audit_logs is append-only: DELETE forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_dm_audit_logs_no_replace
+BEFORE INSERT ON dm_audit_logs
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM dm_audit_logs WHERE id = NEW.id)
+BEGIN
+    SELECT RAISE(ABORT, 'dm_audit_logs is append-only: INSERT OR REPLACE forbidden');
 END;
