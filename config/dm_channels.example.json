@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "min_confidence": 0.75,
+  "repeat_auto_reply_cooldown_hours": 24,
+  "max_escalation_retries": 10,
+  "default_escalation_target": "support_desk",
+  "escalation_channels": ["telegram", "discord"],
+  "platforms": {
+    "fb": {
+      "enabled": true,
+      "channel_key": "main",
+      "page_id_env": "DM_FB_PAGE_ID",
+      "app_secret_env": "META_APP_SECRET",
+      "verify_token_env": "META_VERIFY_TOKEN",
+      "access_token_env": "META_PAGE_ACCESS_TOKEN"
+    },
+    "ig": {
+      "enabled": true,
+      "channel_key": "main",
+      "ig_business_id_env": "DM_IG_BUSINESS_ID",
+      "app_secret_env": "META_APP_SECRET",
+      "verify_token_env": "META_VERIFY_TOKEN",
+      "access_token_env": "META_PAGE_ACCESS_TOKEN"
+    },
+    "line": {
+      "enabled": false,
+      "channel_key": "line_oa",
+      "channel_secret_env": "LINE_CHANNEL_SECRET",
+      "channel_access_token_env": "LINE_CHANNEL_ACCESS_TOKEN",
+      "note": "第一階段不納入 LINE（預設 false）；後續納入時由既有中繼橋轉送，不可直接覆蓋官方帳號原有 Webhook 網址"
+    }
+  }
+}

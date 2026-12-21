@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "policy_note": "所有自動回覆僅能取自本檔 enabled=true 之預審公開標準答案；禁止模型自由編造，庫外或涉及個資／金額／改資料一律轉真人。",
+  "categories": [
+    "directory",
+    "donation_receipt",
+    "member_account",
+    "points_redemption"
+  ],
+  "entries": [
+    {
+      "id": "faq_directory_lookup",
+      "category": "directory",
+      "title": "名錄查詢方式（範例）",
+      "enabled": true,
+      "keywords": ["名錄查詢", "怎麼查", "教會名錄", "機構名錄"],
+      "answer": "您好！歡迎前往本組織公開名錄網站查詢聯絡資訊與聚會時間：https://directory.example.org/ 。如需更正現有資料，請留言告知機構名稱與欲修改欄位，將轉由專人協助核對。"
+    },
+    {
+      "id": "faq_donation_receipt",
+      "category": "donation_receipt",
+      "title": "奉獻收據寄發與查詢說明（範例）",
+      "enabled": true,
+      "keywords": ["奉獻收據", "收據何時寄", "年度收據", "抵稅"],
+      "answer": "您好！本組織提供單筆或年度彙總收據，年度彙總收據通常於次年第一季統一寄發。如需查詢個人收據進度或變更抬頭，請留訊息，我們將轉交行政同工為您處理。"
+    },
+    {
+      "id": "faq_member_phone_verify",
+      "category": "member_account",
+      "title": "會員帳號與手機認證說明（範例）",
+      "enabled": true,
+      "keywords": ["手機認證", "驗證碼", "註冊帳號", "收不到簡訊"],
+      "answer": "您好！註冊帳號後若未收到手機認證簡訊，請先確認手機號碼格式是否正確、未封鎖企業簡訊，並於 3 分鐘後再試一次。若仍無法完成認證，請留言說明狀況，將轉由客服同工協助。"
+    },
+    {
+      "id": "faq_points_shipping",
+      "category": "points_redemption",
+      "title": "點數中心兌換與出貨時程（範例）",
+      "enabled": true,
+      "keywords": ["點數兌換", "何時出貨", "點數中心", "兌換禮品"],
+      "answer": "您好！點數中心兌換申請送出後，一般將於 7 至 14 個工作天內安排寄出。若已逾時未收到或需查詢特定兌換單號，請留言告知，我們將轉由專責同工為您確認。"
+    }
+  ]
+}
