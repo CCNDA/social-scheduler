@@ -7,6 +7,7 @@
     return;
   }
   var BOOT = JSON.parse(bootEl.textContent || '{}');
+  var CAL = window.SocialCalendar || null;
 
   var STATUS_LABELS = {
     draft: '草稿',
@@ -51,6 +52,7 @@
     previewMode: 'fb',
     calMode: 'week',
     weekStart: mondayOf(BOOT.today || new Date().toISOString().slice(0, 10)),
+    monthStart: CAL ? CAL.monthStartOf(BOOT.today || new Date().toISOString().slice(0, 10)) : '',
     filterStatus: 'all',
     filterChannel: 'all',
     auditType: 'all',
@@ -375,9 +377,14 @@
     var container = el('calendar-container');
     container.textContent = '';
 
+    el('cal-mode-month').setAttribute('aria-pressed', state.calMode === 'month' ? 'true' : 'false');
     el('cal-mode-week').setAttribute('aria-pressed', state.calMode === 'week' ? 'true' : 'false');
     el('cal-mode-list').setAttribute('aria-pressed', state.calMode === 'list' ? 'true' : 'false');
-    el('cal-week-nav').classList.toggle('hidden', state.calMode !== 'week');
+    el('cal-week-nav').classList.toggle('hidden', state.calMode === 'list');
+    var isMonth = state.calMode === 'month';
+    el('btn-prev-week').textContent = isMonth ? '上個月' : '上一週';
+    el('btn-this-week').textContent = isMonth ? '本月' : '本週';
+    el('btn-next-week').textContent = isMonth ? '下個月' : '下一週';
 
     var list = filteredPosts();
 
@@ -444,6 +451,11 @@
       return;
     }
 
+    if (state.calMode === 'month') {
+      renderMonth(container, list);
+      return;
+    }
+
     // Weekly 7-day grid (stacks cleanly to 1 column on mobile)
     var weekEnd = addDays(state.weekStart, 6);
     el('cal-heading').textContent = '發文日曆（週檢視）';
@@ -505,6 +517,79 @@
 
       grid.appendChild(col);
     }
+
+    container.appendChild(grid);
+  }
+
+  // Month grid: Monday-first 7 columns at every width; on phones cells show only date + count.
+  function renderMonth(container, list) {
+    var MAX_ITEMS = 3;
+    var byDay = CAL.groupPostsByDay(list);
+    var label = CAL.monthLabel(state.monthStart);
+    el('cal-heading').textContent = '發文日曆（月檢視）';
+    el('cal-range-label').textContent = label;
+
+    var grid = document.createElement('div');
+    grid.className = 'cal-month';
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', label + '發文月曆');
+
+    ['一', '二', '三', '四', '五', '六', '日'].forEach(function (n) {
+      var wd = document.createElement('div');
+      wd.className = 'cal-mweekday';
+      wd.setAttribute('aria-hidden', 'true');
+      wd.textContent = n;
+      grid.appendChild(wd);
+    });
+
+    CAL.buildMonthGrid(state.monthStart).forEach(function (week) {
+      week.forEach(function (day) {
+        var posts = byDay[day.ymd] || [];
+        var cell = document.createElement('div');
+        cell.className = 'cal-mcell' + (day.inMonth ? '' : ' is-out') + (day.ymd === BOOT.today ? ' is-today' : '');
+
+        var dayBtn = document.createElement('button');
+        dayBtn.type = 'button';
+        dayBtn.className = 'cal-mday';
+        var d = parseYmd(day.ymd);
+        dayBtn.setAttribute('aria-label', (d.getMonth() + 1) + ' 月 ' + d.getDate() + ' 日' +
+          (day.ymd === BOOT.today ? '（今天）' : '') + '，' + posts.length + ' 則貼文，切換到該週');
+        var num = document.createElement('span');
+        num.className = 'cal-mnum';
+        num.textContent = String(d.getDate());
+        dayBtn.appendChild(num);
+        if (posts.length) {
+          var cnt = document.createElement('span');
+          cnt.className = 'cal-mcount';
+          cnt.textContent = posts.length + ' 則';
+          dayBtn.appendChild(cnt);
+        }
+        dayBtn.addEventListener('click', function () {
+          state.calMode = 'week';
+          state.weekStart = mondayOf(day.ymd);
+          renderCalendar();
+        });
+        cell.appendChild(dayBtn);
+
+        posts.slice(0, MAX_ITEMS).forEach(function (p) {
+          var item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'cal-mitem st-' + p.status;
+          item.title = (STATUS_LABELS[p.status] || p.status) + '：' + p.title;
+          item.textContent = String(p.scheduled_at || '').slice(11, 16) + ' ' + p.title;
+          item.addEventListener('click', function () { loadPostIntoEditor(p); });
+          cell.appendChild(item);
+        });
+        if (posts.length > MAX_ITEMS) {
+          var more = document.createElement('span');
+          more.className = 'cal-mmore';
+          more.textContent = '另有 ' + (posts.length - MAX_ITEMS) + ' 則';
+          cell.appendChild(more);
+        }
+
+        grid.appendChild(cell);
+      });
+    });
 
     container.appendChild(grid);
   }
@@ -824,11 +909,32 @@
     updateComposeUI();
   });
 
+  if (CAL) {
+    el('cal-mode-month').addEventListener('click', function () {
+      state.calMode = 'month';
+      state.monthStart = CAL.monthStartOf(addDays(state.weekStart, 3));
+      renderCalendar();
+    });
+  } else {
+    el('cal-mode-month').classList.add('hidden');
+  }
   el('cal-mode-week').addEventListener('click', function () { state.calMode = 'week'; renderCalendar(); });
   el('cal-mode-list').addEventListener('click', function () { state.calMode = 'list'; renderCalendar(); });
-  el('btn-prev-week').addEventListener('click', function () { state.weekStart = addDays(state.weekStart, -7); renderCalendar(); });
-  el('btn-this-week').addEventListener('click', function () { state.weekStart = mondayOf(BOOT.today); renderCalendar(); });
-  el('btn-next-week').addEventListener('click', function () { state.weekStart = addDays(state.weekStart, 7); renderCalendar(); });
+  el('btn-prev-week').addEventListener('click', function () {
+    if (state.calMode === 'month') state.monthStart = CAL.addMonths(state.monthStart, -1);
+    else state.weekStart = addDays(state.weekStart, -7);
+    renderCalendar();
+  });
+  el('btn-this-week').addEventListener('click', function () {
+    if (state.calMode === 'month') state.monthStart = CAL.monthStartOf(BOOT.today);
+    else state.weekStart = mondayOf(BOOT.today);
+    renderCalendar();
+  });
+  el('btn-next-week').addEventListener('click', function () {
+    if (state.calMode === 'month') state.monthStart = CAL.addMonths(state.monthStart, 1);
+    else state.weekStart = addDays(state.weekStart, 7);
+    renderCalendar();
+  });
   el('filter-status').addEventListener('change', function (ev) { state.filterStatus = ev.target.value; renderCalendar(); });
   el('filter-channel').addEventListener('change', function (ev) { state.filterChannel = ev.target.value; renderCalendar(); });
 

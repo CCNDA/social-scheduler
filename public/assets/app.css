@@ -716,6 +716,88 @@ footer {
   gap: 8px;
 }
 
+/* Month view: 7 columns at every width; phones show date + count only */
+.cal-month {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+.cal-mweekday {
+  text-align: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  padding: 4px 0;
+}
+.cal-mcell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  min-height: 104px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  background: #ffffff;
+}
+.cal-mcell.is-out { background: var(--bg); }
+.cal-mcell.is-out .cal-mnum { color: var(--muted); font-weight: 400; }
+.cal-mcell.is-today { border-color: var(--brand); background: var(--brand-tint); }
+.cal-mday {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  width: 100%;
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+.cal-mday:hover { background: var(--brand-tint); }
+.cal-mnum { font-size: 14px; font-weight: 700; }
+.cal-mcell.is-today .cal-mnum { color: var(--brand); }
+.cal-mcount {
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffffff;
+  background: var(--brand);
+  border-radius: 999px;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+.cal-mitem {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--muted);
+  border-radius: 4px;
+  background: #ffffff;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cal-mitem:hover { border-color: var(--brand); }
+.cal-mitem.st-pending_approval { border-left-color: #b26a00; }
+.cal-mitem.st-scheduled,
+.cal-mitem.st-published { border-left-color: var(--ok); }
+.cal-mitem.st-failed,
+.cal-mitem.st-partial_failed { border-left-color: var(--danger); }
+.cal-mmore { font-size: 12px; color: var(--muted); padding: 0 4px; }
+
 .hidden { display: none !important; }
 
 @media (max-width: 860px) {
@@ -733,4 +815,9 @@ footer {
   .filter-bar { grid-template-columns: minmax(0, 1fr); }
   .tab-btn { flex: 1 1 auto; justify-content: center; padding: 9px 10px; font-size: 14px; }
   .btn-row .btn { width: 100%; }
+  .cal-month { gap: 2px; }
+  .cal-mcell { min-height: 52px; padding: 2px; }
+  .cal-mitem, .cal-mmore { display: none; }
+  .cal-mday { flex-direction: column; align-items: center; justify-content: flex-start; height: 100%; padding: 2px 0; text-align: center; }
+  .cal-mcount { font-size: 11px; padding: 0 4px; }
 }
