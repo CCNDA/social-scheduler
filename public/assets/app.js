@@ -911,8 +911,8 @@
 
   if (CAL) {
     el('cal-mode-month').addEventListener('click', function () {
+      state.monthStart = CAL.monthOnEnter(state.calMode, state.weekStart, state.monthStart);
       state.calMode = 'month';
-      state.monthStart = CAL.monthStartOf(addDays(state.weekStart, 3));
       renderCalendar();
     });
   } else {

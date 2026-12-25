@@ -50,4 +50,12 @@ assert.deepStrictEqual(Object.keys(g).sort(), ['2026-12-25', '2026-12-26']);
 assert.deepStrictEqual(g['2026-12-25'].map(function (p) { return p.id; }), [2, 1]);
 assert.strictEqual(g['2026-12-26'].length, 1);
 
+// Month toggle: entering from week view picks the month holding the week's Thursday;
+// re-pressing while already in month view keeps the month (even after paging across a year boundary).
+assert.strictEqual(cal.monthOnEnter('week', '2026-11-30', null), '2026-12-01');
+assert.strictEqual(cal.monthOnEnter('week', '2026-12-28', null), '2026-12-01');
+assert.strictEqual(cal.monthOnEnter('list', '2026-12-28', '2027-01-01'), '2026-12-01');
+assert.strictEqual(cal.monthOnEnter('month', '2026-12-21', '2027-01-01'), '2027-01-01');
+assert.strictEqual(cal.monthOnEnter('month', '2026-12-21', cal.addMonths('2026-12-01', 1)), '2027-01-01');
+
 console.log('test_calendar_month.js: all assertions passed');

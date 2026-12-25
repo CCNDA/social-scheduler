@@ -27,6 +27,14 @@
     return formatYmd(new Date(d.getFullYear(), d.getMonth() + delta, 1));
   }
 
+  /* Month to show when the month toggle is pressed: stay on the current month if already in month view
+     (re-pressing must not jump back), otherwise the month holding most of the current Monday-first week. */
+  function monthOnEnter(calMode, weekStart, monthStart) {
+    if (calMode === 'month' && monthStart) return monthStartOf(monthStart);
+    var d = parseYmd(weekStart);
+    return monthStartOf(formatYmd(new Date(d.getFullYear(), d.getMonth(), d.getDate() + 3)));
+  }
+
   function monthLabel(monthFirst) {
     var d = parseYmd(monthFirst);
     return d.getFullYear() + ' 年 ' + (d.getMonth() + 1) + ' 月';
@@ -72,6 +80,7 @@
   var api = {
     monthStartOf: monthStartOf,
     addMonths: addMonths,
+    monthOnEnter: monthOnEnter,
     monthLabel: monthLabel,
     buildMonthGrid: buildMonthGrid,
     groupPostsByDay: groupPostsByDay
