@@ -26,7 +26,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -695,6 +695,200 @@ class TestSocialDispatch(unittest.TestCase):
                 bconn.close()
         finally:
             conn.close()
+
+    def test_meta_error_db_finalize_exception_marks_internal_and_releases_remaining_targets(self):
+        """Re-review fix: DB failure inside except MetaGraphError or release_unprocessed_targets must never strand targets."""
+        now_dt = datetime.datetime(2026, 12, 8, 19, 5, tzinfo=TW)
+        p1 = self._insert_post("第一篇Graph500遇鎖庫", "內容一", "2026-12-08T19:00:00+08:00", [("main", "fb")])
+        p2 = self._insert_post("第二篇不應卡住", "內容二", "2026-12-08T19:01:00+08:00", [("main", "fb")])
+
+        client = FakeMetaClient()
+        client.fail_fb_queue = [sd.MetaGraphError("500", "Transient Graph server error"), None]
+
+        orig_finalize = sd.finalize_post_status
+        fin_calls = {"n": 0}
+
+        def fail_once_finalize(conn, post_id, now_iso):
+            fin_calls["n"] += 1
+            if fin_calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_finalize(conn, post_id, now_iso)
+
+        stderr_buf = io.StringIO()
+        sd.finalize_post_status = fail_once_finalize
+        try:
+            with redirect_stderr(stderr_buf):
+                res = sd.run_dispatch(self.db_path, CHANNELS, client, now_dt)
+        finally:
+            sd.finalize_post_status = orig_finalize
+
+        self.assertTrue(res["internal_error"], "DB failure during error recording must set internal_error=True")
+        self.assertTrue(res["alerts"], "Must record alert on DB failure")
+        self.assertIn("ALERT:", stderr_buf.getvalue())
+
+        conn = sd.open_db(self.db_path)
+        try:
+            t1 = conn.execute("SELECT target_status, error_code FROM social_post_targets WHERE post_id = ?", (p1,)).fetchone()
+            t2 = conn.execute("SELECT target_status, attempt_count FROM social_post_targets WHERE post_id = ?", (p2,)).fetchone()
+            self.assertEqual(t1["target_status"], "failed")
+            self.assertEqual(t1["error_code"], "INTERNAL")
+            self.assertEqual(t2["target_status"], "pending", "Second target must NOT stay stuck in dispatching")
+            self.assertEqual(t2["attempt_count"], 0, "Released second target must NOT consume attempt_count")
+        finally:
+            conn.close()
+
+        # Next tick must claim and publish p2 cleanly
+        res2 = sd.run_dispatch(self.db_path, CHANNELS, client, now_dt + datetime.timedelta(minutes=1))
+        self.assertFalse(res2["internal_error"])
+        self.assertEqual(res2["claimed_count"], 1)
+        self.assertEqual(res2["results"][0]["post_id"], p2)
+        self.assertEqual(res2["results"][0]["status"], "published")
+
+        # Also verify fatal 190 path does not crash unhandled if release_unprocessed_targets raises OperationalError
+        self._insert_post("190測試一", "190內容一", "2026-12-08T19:02:00+08:00", [("main", "fb")])
+        self._insert_post("190測試二", "190內容二", "2026-12-08T19:03:00+08:00", [("main", "fb")])
+        c190 = FakeMetaClient()
+        c190.fail_next_fb = sd.MetaGraphError("190", "Invalid OAuth access token")
+        orig_release = sd.release_unprocessed_targets
+
+        def broken_release(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked during release")
+
+        stderr_buf2 = io.StringIO()
+        sd.release_unprocessed_targets = broken_release
+        try:
+            with redirect_stderr(stderr_buf2):
+                res190 = sd.run_dispatch(self.db_path, CHANNELS, c190, now_dt + datetime.timedelta(minutes=2))
+        finally:
+            sd.release_unprocessed_targets = orig_release
+
+        self.assertTrue(res190["fatal_error"])
+        self.assertTrue(res190["internal_error"])
+        self.assertIn("ALERT:", stderr_buf2.getvalue())
+
+    def test_post_publish_db_finalize_failure_preserves_remote_id(self):
+        """Non-blocking suggestion: if publish succeeded before DB finalize failed, record remote_post_id."""
+        now_dt = datetime.datetime(2026, 12, 8, 19, 5, tzinfo=TW)
+        pid = self._insert_post("發出後鎖庫保留ID", "發出後鎖庫內容", "2026-12-08T19:00:00+08:00", [("main", "fb")])
+        client = FakeMetaClient()
+        orig_finalize = sd.finalize_post_status
+        called = {"n": 0}
+
+        def fail_once(conn, post_id, now_iso):
+            called["n"] += 1
+            if called["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_finalize(conn, post_id, now_iso)
+
+        sd.finalize_post_status = fail_once
+        try:
+            res = sd.run_dispatch(self.db_path, CHANNELS, client, now_dt)
+        finally:
+            sd.finalize_post_status = orig_finalize
+
+        self.assertEqual(res["results"][0]["status"], "failed")
+        self.assertEqual(res["results"][0]["error_code"], "INTERNAL")
+        conn = sd.open_db(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT target_status, remote_post_id, error_code, error_message FROM social_post_targets WHERE post_id = ?",
+                (pid,),
+            ).fetchone()
+            self.assertEqual(row["target_status"], "failed")
+            self.assertEqual(row["error_code"], "INTERNAL")
+            self.assertEqual(row["remote_post_id"], "fb_101")
+            self.assertIn("fb_101", row["error_message"])
+        finally:
+            conn.close()
+
+    def test_approval_recheck_missing_approved_by_only_and_main_exit_codes(self):
+        """Cover isolated missing approved_by mutant and main() non-zero exit codes (3 on 190, 5 on internal DB error)."""
+        now_dt = datetime.datetime(2026, 12, 8, 19, 5, tzinfo=TW)
+        p_missing_by = self._insert_post(
+            "只有approved_by為空",
+            "有approval_type與approved_at但缺approved_by",
+            "2026-12-08T19:00:00+08:00",
+            [("main", "fb")],
+            status="scheduled",
+            is_routine=0,
+            approval_type="approver",
+            approved_by="",
+            approved_at="2026-12-08T10:00:00+08:00",
+        )
+        client = FakeMetaClient()
+        sd.run_dispatch(self.db_path, CHANNELS, client, now_dt)
+        self.assertEqual(len(client.calls), 0, "Missing approved_by alone must block dispatch")
+        conn = sd.open_db(self.db_path)
+        try:
+            row = conn.execute("SELECT target_status, error_code FROM social_post_targets WHERE post_id = ?", (p_missing_by,)).fetchone()
+            self.assertEqual(row["target_status"], "failed")
+            self.assertEqual(row["error_code"], "NOT_APPROVED")
+        finally:
+            conn.close()
+
+        # Verify main() returns exit code 3 on fatal 190 and exit code 5 on internal_error
+        tok_file = pathlib.Path(self._tmp.name) / "meta_token.txt"
+        tok_file.write_text("EAAGFAKE_TOKEN_FOR_MAIN_EXIT_TEST", encoding="utf-8")
+        try:
+            os.chmod(tok_file, 0o600)
+        except Exception:
+            pass
+
+        orig_env = {k: os.environ.get(k) for k in ("SOCIAL_STATE_DIR", "META_SYSTEM_USER_TOKEN_FILE")}
+        os.environ["SOCIAL_STATE_DIR"] = str(self._tmp.name)
+        os.environ["META_SYSTEM_USER_TOKEN_FILE"] = str(tok_file)
+
+        orig_client_cls = sd.MetaGraphClient
+        orig_perm = sd.validate_token_file_permissions
+        try:
+            sd.validate_token_file_permissions = lambda p, **kw: None
+
+            # Case 1: 190 fatal auth -> exit 3
+            self._insert_post("main190", "main190內容", "2026-12-08T19:00:00+08:00", [("main", "fb")])
+
+            class Fake190Client(FakeMetaClient):
+                def __init__(self, api_ver, token):
+                    super().__init__()
+                    self.fail_next_fb = sd.MetaGraphError("190", "Invalid OAuth access token")
+
+            sd.MetaGraphClient = Fake190Client
+            out1, err1 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out1), redirect_stderr(err1):
+                rc1 = sd.main(["--now", now_dt.isoformat(timespec="seconds")])
+            self.assertEqual(rc1, 3, f"Expected exit code 3 on 190, got {rc1}; out={out1.getvalue()}")
+
+            # Case 2: DB error during MetaGraphError handling -> exit 5
+            class Fake500Client(FakeMetaClient):
+                def __init__(self, api_ver, token):
+                    super().__init__()
+                    self.fail_next_fb = sd.MetaGraphError("500", "Server error")
+
+            sd.MetaGraphClient = Fake500Client
+            orig_finalize = sd.finalize_post_status
+            flag = {"n": 0}
+
+            def lock_once(conn, post_id, now_iso):
+                flag["n"] += 1
+                if flag["n"] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_finalize(conn, post_id, now_iso)
+
+            sd.finalize_post_status = lock_once
+            out2, err2 = io.StringIO(), io.StringIO()
+            try:
+                with redirect_stdout(out2), redirect_stderr(err2):
+                    rc2 = sd.main(["--now", (now_dt + datetime.timedelta(minutes=1)).isoformat(timespec="seconds")])
+            finally:
+                sd.finalize_post_status = orig_finalize
+            self.assertEqual(rc2, 5, f"Expected exit code 5 on internal DB error, got {rc2}; out={out2.getvalue()}")
+        finally:
+            sd.MetaGraphClient = orig_client_cls
+            sd.validate_token_file_permissions = orig_perm
+            for k, v in orig_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

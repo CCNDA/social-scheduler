@@ -53,7 +53,7 @@ cp config/roles.example.json config/local/roles.json
   SOCIAL_BACKUP_DIR=/srv/social-scheduler/backups \
   bash tools/backup_sqlite.sh
   ```
-  腳本以 `umask 077` 與 `install -d -m 700` 建立備份目錄，透過 SQLite backup API 產出一致快照並執行 `PRAGMA integrity_check;` 驗證為 `ok` 後才落盤，預設保留最新 30 份。
+  腳本以 `umask 077` 搭配 `mkdir -p` 與 `chmod 700` 建立備份目錄，透過 SQLite backup API 產出一致快照並執行 `PRAGMA integrity_check;` 驗證為 `ok` 後才落盤，預設保留最新 30 份。
 
 - **災難還原步驟**：
   1. 暫停排程（註解 `tools/social_dispatch.py` 的 cron）並停止 Web PHP-FPM（例如 `sudo systemctl stop php8.3-fpm`），確保沒有程序寫入。

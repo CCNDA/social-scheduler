@@ -637,6 +637,76 @@ def write_system_audit(
     )
 
 
+def _mark_target_internal_failed(
+    conn: sqlite3.Connection,
+    item: Dict[str, Any],
+    now_iso: str,
+    err_msg: str,
+    remote_id: str = "",
+) -> bool:
+    """Best-effort mark one target failed/INTERNAL so it never stays stranded in dispatching."""
+    tid = int(item["target_id"])
+    pid = int(item["post_id"])
+    ch_key = str(item["channel_key"])
+    platform = str(item["platform"])
+    safe_msg = mask_secrets(err_msg)
+    if remote_id:
+        safe_msg = f"{safe_msg} (remote_post_id={remote_id})"
+    audit_extra = f"（已取得 remote_post_id={remote_id}，請勿重複人工重試）" if remote_id else "（已標失敗防卡住，請人工確認是否已發出）"
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if remote_id:
+                conn.execute(
+                    """
+                    UPDATE social_post_targets
+                    SET target_status = 'failed',
+                        remote_post_id = ?,
+                        error_code = 'INTERNAL',
+                        error_message = ?
+                    WHERE id = ?
+                    """,
+                    (remote_id, safe_msg, tid),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE social_post_targets
+                    SET target_status = 'failed',
+                        error_code = 'INTERNAL',
+                        error_message = ?
+                    WHERE id = ?
+                    """,
+                    (safe_msg, tid),
+                )
+            agg = finalize_post_status(conn, pid, now_iso)
+            write_system_audit(
+                conn,
+                pid,
+                "dispatch_fail",
+                "publishing",
+                agg,
+                f"{platform.upper()} {ch_key} 非預期例外 [INTERNAL] {safe_msg}{audit_extra}",
+                now_iso,
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+    except Exception as db_exc:
+        print(
+            mask_secrets(
+                f"ALERT: target {tid} (post {pid}) internal error AND DB finalize failed: {type(db_exc).__name__}: {db_exc}"
+            ),
+            file=sys.stderr,
+        )
+        return False
+
+
 def dispatch_single_target(
     conn: sqlite3.Connection,
     client: MetaGraphClient,
@@ -657,6 +727,7 @@ def dispatch_single_target(
     platform = str(item["platform"])
     attempt = int(item["attempt_count"])
     is_retry = attempt > 1 or bool(str(item.get("prev_last_attempt_at") or "").strip())
+    remote_id = ""
 
     ch = channels_by_key.get(ch_key)
     try:
@@ -877,47 +948,19 @@ def dispatch_single_target(
 
     except Exception as exc:
         err_msg = mask_secrets(f"{type(exc).__name__}: {exc}")
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    """
-                    UPDATE social_post_targets
-                    SET target_status = 'failed',
-                        error_code = 'INTERNAL',
-                        error_message = ?
-                    WHERE id = ?
-                    """,
-                    (err_msg, tid),
-                )
-                agg = finalize_post_status(conn, pid, now_iso)
-                write_system_audit(
-                    conn,
-                    pid,
-                    "dispatch_fail",
-                    "publishing",
-                    agg,
-                    f"{platform.upper()} {ch_key} 非預期例外 [INTERNAL] {err_msg}（已標失敗防卡住，請人工確認是否已發出）",
-                    now_iso,
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-        except Exception as db_exc:
-            print(
-                mask_secrets(
-                    f"ALERT: target {tid} (post {pid}) internal error AND DB finalize failed: {type(db_exc).__name__}: {db_exc}"
-                ),
-                file=sys.stderr,
-            )
-        return {
+        marked = _mark_target_internal_failed(conn, item, now_iso, err_msg, remote_id=remote_id)
+        out: Dict[str, Any] = {
             "target_id": tid,
             "post_id": pid,
             "status": "failed",
             "error_code": "INTERNAL",
-            "error_message": err_msg,
+            "error_message": f"{err_msg} (remote_post_id={remote_id})" if remote_id else err_msg,
         }
+        if remote_id:
+            out["remote_post_id"] = remote_id
+        if not marked:
+            out["db_error"] = True
+        return out
 
 
 def run_dispatch(
@@ -967,6 +1010,7 @@ def run_dispatch(
                 "stale_dispatching": stale_dispatching,
                 "alerts": alerts,
                 "fatal_error": False,
+                "internal_error": False,
             }
 
         if client is None:
@@ -976,34 +1020,107 @@ def run_dispatch(
         claimed, rejected_unapproved = claim_due_targets(conn, now_dt, rate_limit_backoff_s=rate_limit_backoff_s)
         results: List[Dict[str, Any]] = list(rejected_unapproved)
         fatal_error = False
+        internal_error = False
 
         for idx, item in enumerate(claimed):
-            res = dispatch_single_target(
-                conn,
-                client,
-                channels_by_key,
-                item,
-                now_dt,
-                unpublished_test_mode,
-                ig_poll_max_wait_s=ig_poll_max_wait_s,
-                ig_poll_interval_s=ig_poll_interval_s,
-                sleep_fn=sleep_fn,
-            )
+            remaining = claimed[idx + 1 :]
+            try:
+                res = dispatch_single_target(
+                    conn,
+                    client,
+                    channels_by_key,
+                    item,
+                    now_dt,
+                    unpublished_test_mode,
+                    ig_poll_max_wait_s=ig_poll_max_wait_s,
+                    ig_poll_interval_s=ig_poll_interval_s,
+                    sleep_fn=sleep_fn,
+                )
+            except Exception as loop_exc:
+                internal_error = True
+                err_msg = mask_secrets(f"{type(loop_exc).__name__}: {loop_exc}")
+                alert_msg = mask_secrets(
+                    f"ALERT: target #{item['target_id']} (post #{item['post_id']}) dispatch/DB error: {err_msg} "
+                    f"— marking target failed/INTERNAL and releasing {len(remaining)} remaining target(s)"
+                )
+                alerts.append(alert_msg)
+                print(alert_msg, file=sys.stderr)
+                _mark_target_internal_failed(conn, item, now_iso, err_msg)
+                results.append(
+                    {
+                        "target_id": int(item["target_id"]),
+                        "post_id": int(item["post_id"]),
+                        "status": "failed",
+                        "error_code": "INTERNAL",
+                        "error_message": err_msg,
+                    }
+                )
+                if remaining:
+                    try:
+                        release_unprocessed_targets(
+                            conn,
+                            remaining,
+                            now_iso,
+                            f"因前序目標發生系統／資料庫錯誤 [INTERNAL]，本目標退回待發且不消耗重試次數",
+                        )
+                    except Exception as rel_exc:
+                        rel_alert = mask_secrets(
+                            f"ALERT: failed to release {len(remaining)} remaining target(s) after internal error: "
+                            f"{type(rel_exc).__name__}: {rel_exc}"
+                        )
+                        alerts.append(rel_alert)
+                        print(rel_alert, file=sys.stderr)
+                break
+
             results.append(res)
+            if res.get("db_error"):
+                internal_error = True
+                alert_msg = mask_secrets(
+                    f"ALERT: target #{item['target_id']} (post #{item['post_id']}) DB error while recording failure — "
+                    f"releasing {len(remaining)} remaining target(s)"
+                )
+                alerts.append(alert_msg)
+                print(alert_msg, file=sys.stderr)
+                if remaining:
+                    try:
+                        release_unprocessed_targets(
+                            conn,
+                            remaining,
+                            now_iso,
+                            "因前序目標寫入失敗狀態時資料庫異常，本目標退回待發且不消耗重試次數",
+                        )
+                    except Exception as rel_exc:
+                        rel_alert = mask_secrets(
+                            f"ALERT: failed to release {len(remaining)} remaining target(s) after DB error: "
+                            f"{type(rel_exc).__name__}: {rel_exc}"
+                        )
+                        alerts.append(rel_alert)
+                        print(rel_alert, file=sys.stderr)
+                break
+
             if res.get("fatal_auth"):
                 fatal_error = True
                 alert_msg = mask_secrets(
                     f"ALERT: Meta Graph fatal auth/permission error [{res.get('error_code')}] "
-                    f"{res.get('error_message')} — aborting dispatch tick and releasing {len(claimed) - idx - 1} remaining target(s)"
+                    f"{res.get('error_message')} — aborting dispatch tick and releasing {len(remaining)} remaining target(s)"
                 )
                 alerts.append(alert_msg)
                 print(alert_msg, file=sys.stderr)
-                release_unprocessed_targets(
-                    conn,
-                    claimed[idx + 1 :],
-                    now_iso,
-                    f"因前序目標發生致命權杖／權限錯誤 [{res.get('error_code')}]，本目標退回待發且不消耗重試次數",
-                )
+                try:
+                    release_unprocessed_targets(
+                        conn,
+                        remaining,
+                        now_iso,
+                        f"因前序目標發生致命權杖／權限錯誤 [{res.get('error_code')}]，本目標退回待發且不消耗重試次數",
+                    )
+                except Exception as rel_exc:
+                    internal_error = True
+                    rel_alert = mask_secrets(
+                        f"ALERT: failed to release {len(remaining)} remaining target(s) after fatal auth error: "
+                        f"{type(rel_exc).__name__}: {rel_exc}"
+                    )
+                    alerts.append(rel_alert)
+                    print(rel_alert, file=sys.stderr)
                 break
 
         return {
@@ -1014,6 +1131,7 @@ def run_dispatch(
             "stale_dispatching": stale_dispatching,
             "alerts": alerts,
             "fatal_error": fatal_error,
+            "internal_error": internal_error,
         }
     finally:
         conn.close()
@@ -1065,10 +1183,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         client = MetaGraphClient(api_ver, token)
 
     summary = run_dispatch(db_path, channels_by_key, client, now_dt, unpublished_test_mode=unpublished, dry_run=args.dry_run)
-    ok = not summary.get("fatal_error") and not summary.get("stale_dispatching")
+    ok = not summary.get("fatal_error") and not summary.get("stale_dispatching") and not summary.get("internal_error")
     print(json.dumps({"ok": ok, **summary}, ensure_ascii=False))
     if summary.get("fatal_error"):
         return 3
+    if summary.get("internal_error"):
+        return 5
     if summary.get("stale_dispatching"):
         return 4
     return 0
