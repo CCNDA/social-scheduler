@@ -77,6 +77,9 @@ try {
     assert_true(str_contains($html, 'id="sched-time" aria-label="預定發布時間"'), 'sched-time input has accessible aria-label');
     assert_true(str_contains($html, 'id="ig-body" name="ig_body_override" class="ig-textarea" aria-label="IG 專用文案'), 'ig-body textarea has accessible aria-label');
     assert_true(str_contains($html, 'id="post-updated-at"'), 'Editor form includes hidden post-updated-at optimistic lock field');
+    assert_true(str_contains($html, 'id="cal-mode-month" aria-pressed="false">月檢視</button>'), 'Calendar offers month view toggle');
+    assert_true(str_contains($html, 'src="assets/calendar.js?v='), 'Page loads calendar.js helper before app.js');
+    assert_true(strpos($html, 'assets/calendar.js') < strpos($html, 'assets/app.js'), 'calendar.js is loaded before app.js');
 
     // 2. Service token (no email header) denied with 403 on both GET and POST
     $resSvcGet = social_handle_api_request($config, $pdo, [

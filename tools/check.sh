@@ -52,6 +52,18 @@ if [ ${#js_files[@]} -gt 0 ] && command -v node >/dev/null 2>&1; then
   done
   echo "  Checked ${#js_files[@]} .js file(s)"
 fi
+js_tests=(tests/test_*.js)
+if [ ${#js_tests[@]} -gt 0 ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo "  ✗ node not found (required for tests/test_*.js)"
+    fail=1
+  else
+    for t in "${js_tests[@]}"; do
+      out=$(node "$t" 2>&1); rc=$?
+      if [ $rc -eq 0 ]; then echo "  ✓ $t"; else echo "  ✗ $t (exit $rc)"; printf '%s\n' "$out" | tail -20 | sed 's/^/      /'; fail=1; fi
+    done
+  fi
+fi
 
 echo "== 4. Python tests (tests/test_*.py)"
 py_tests=(tests/test_*.py)

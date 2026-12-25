@@ -339,10 +339,11 @@ function social_render_main_page(array $config, array $user, array $posts, array
     <div class="cal-toolbar">
       <div>
         <h2 id="cal-heading">發文日曆</h2>
-        <p class="hint cal-hint">電腦版顯示一週七欄，手機自動改為逐日卡片清單，點擊貼文可載入編輯。</p>
+        <p class="hint cal-hint">月檢視看整月排程密度，點日期跳到該週；週檢視電腦版顯示七欄、手機改為逐日卡片，點擊貼文可載入編輯。</p>
       </div>
       <div class="cal-controls">
         <div class="seg" role="group" aria-label="日曆檢視切換">
+          <button type="button" id="cal-mode-month" aria-pressed="false">月檢視</button>
           <button type="button" id="cal-mode-week" aria-pressed="true">週檢視</button>
           <button type="button" id="cal-mode-list" aria-pressed="false">全部清單</button>
         </div>
@@ -411,6 +412,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
 </footer>
 
 <script id="social-bootstrap" type="application/json"><?= $bootstrapJson ?></script>
+<script src="assets/calendar.js?v=<?= h((string) $config['version']) ?>" defer></script>
 <script src="assets/app.js?v=<?= h((string) $config['version']) ?>" defer></script>
 </body>
 </html>

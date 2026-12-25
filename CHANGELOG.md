@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.2.1] - 2026-12-25 —— W2 Month Calendar View
+
+- Add a Monday-first month view to the publishing calendar (`月檢視`, alongside week and list views): 7 columns at every width, up to 3 posts per day with status colour and `+N` overflow on desktop, date + post count only on phones (no horizontal scroll at 320px); tapping a date jumps to that week, tapping a post opens it in the editor.
+- Extract pure date helpers into `public/assets/calendar.js` (`monthStartOf`, `addMonths`, `monthLabel`, `buildMonthGrid`, `groupPostsByDay`), loaded before `app.js` and unit-tested in Node (`tests/test_calendar_month.js`).
+- `tools/check.sh` now runs `tests/test_*.js` with Node; `tests/test_w2_http.php` asserts the month toggle and script order.
+- Re-pressing `月檢視` while already in month view keeps the current month instead of jumping back to the month of the last viewed week (`monthOnEnter`, review by 大沈).
+
 ## [0.2.0] - 2026-12-08 —— W2 Post Editor, Media Pipeline & Publishing Calendar
 
 - Implement standalone PHP 8.3 core modules (`lib/config.php`, `lib/html.php`, `lib/auth.php`, `lib/media.php`, `lib/store.php`, `lib/notifier.php`) with zero external framework dependencies.
