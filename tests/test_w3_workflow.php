@@ -352,6 +352,19 @@ try {
     $cleanSelfOk = social_approve_post($pdo, $config, $editor, $pCleanRoutine['id'], (string) $pCleanRoutine['updated_at'])['post'];
     assert_true($cleanSelfOk['status'] === 'scheduled' && $cleanSelfOk['approval_type'] === 'self_routine', 'Never-rejected routine draft can still be self-approved by editor');
 
+    // 8. social_retry_post MUST refuse/skip failed targets that already recorded remote_post_id (prevents duplicate publish)
+    $pdo->prepare("UPDATE social_posts SET status = 'failed' WHERE id = :id")->execute([':id' => $cleanSelfOk['id']]);
+    $pdo->prepare("UPDATE social_post_targets SET target_status = 'failed', remote_post_id = 'fb_already_999', error_code = 'INTERNAL' WHERE post_id = :id")
+        ->execute([':id' => $cleanSelfOk['id']]);
+    $pSentFailed = social_get_post($pdo, $cleanSelfOk['id']);
+    $retrySentBlocked = false;
+    try {
+        social_retry_post($pdo, $config, $editor, $cleanSelfOk['id'], (string) $pSentFailed['updated_at']);
+    } catch (SocialConflictException $e) {
+        $retrySentBlocked = str_contains($e->getMessage(), 'remote_post_id');
+    }
+    assert_true($retrySentBlocked, 'social_retry_post must refuse retrying failed targets that already have remote_post_id');
+
     echo "OK: W3 approval workflow, reject guard, reschedule, cancel+cleanup, selective retry, notifier contract, and audit immutability verified\n";
 } finally {
     $pdo = null;

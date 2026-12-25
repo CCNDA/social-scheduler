@@ -1208,18 +1208,31 @@ function social_retry_post(PDO $pdo, array $config, array $user, int $postId, st
         social_assert_no_dispatching_targets($pdo, $postId);
         social_assert_editor_scope($user, $existing, '重試');
 
-        // Reset ONLY `failed` targets to `pending`; `published` targets MUST remain untouched.
+        // Reset ONLY `failed` targets without a recorded `remote_post_id` to `pending`;
+        // `published` targets and targets that already succeeded remotely MUST NOT be re-sent.
         $updT = $pdo->prepare(
             "UPDATE social_post_targets
              SET target_status = 'pending',
                  attempt_count = 0,
                  error_code = '',
                  error_message = ''
-             WHERE post_id = :id AND target_status = 'failed'"
+             WHERE post_id = :id
+               AND target_status = 'failed'
+               AND TRIM(COALESCE(remote_post_id, '')) = ''"
         );
         $updT->execute([':id' => $postId]);
         $count = $updT->rowCount();
         if ($count === 0) {
+            $chkSent = $pdo->prepare(
+                "SELECT COUNT(*) FROM social_post_targets
+                 WHERE post_id = :id
+                   AND target_status = 'failed'
+                   AND TRIM(COALESCE(remote_post_id, '')) <> ''"
+            );
+            $chkSent->execute([':id' => $postId]);
+            if ((int) $chkSent->fetchColumn() > 0) {
+                throw new SocialConflictException('失敗目標皆已記錄遠端貼文編號（remote_post_id），代表遠端可能已發出，禁止重試以免重複發文。');
+            }
             throw new SocialConflictException('找不到可重試的失敗目標。');
         }
 

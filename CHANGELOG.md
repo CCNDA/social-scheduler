@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.4.0] - 2026-12-25 —— W4 Direct Meta Graph API Dispatcher & WAL Hot Backup
+
+- Implement single-path local scheduler direct dispatch engine (`tools/social_dispatch.py`) with SQLite `BEGIN IMMEDIATE` atomic target claim locking, SQL-level W3 approval re-verification (`NOT_APPROVED` guard), stale `dispatching` (>15 min) watchdog alerts, retry-only full-text 5-minute duplicate guard, all 3 Facebook posting modes (`photos`+appended link / link-card `feed` / text-only `feed`), `META_FB_UNPUBLISHED_TEST_MODE=true` (`published=false`), Instagram two-step container polling (up to 30s, `IN_PROGRESS`/`9007` not consuming retries, `PUBLISHED` resolving real media ID), fatal auth/permission (190/10/102/200-299) immediate tick abort + stderr alert + non-zero exit, rate-limit (4/17/32/613) cooldown backoff without consuming retries, non-`MetaGraphError` isolation (`INTERNAL`), `chmod 600` token-file permission verification, `Authorization: Bearer` header auth, `--dry-run`, and token/secret masking.
+- Implement consistent SQLite WAL hot backup script (`tools/backup_sqlite.sh`) with `umask 077`, `mkdir -p` + `chmod 700`, SQLite backup API + `PRAGMA integrity_check` verification, same-second collision avoidance, 30-backup retention rotation, and full restore procedure in `README.md`.
+- Add comprehensive automated W4 test suite (`tests/test_dispatch.py`) including negative controls for approval re-check, 5-minute dedup boundary, shared-prefix distinct posts, 190 fatal abort, rate-limit backoff, non-`MetaGraphError` exception handling, stale `dispatching` alerting, token-file permissions, IG polling/`PUBLISHED` media ID resolution, Bearer header auth, and `backup_sqlite.sh` uncheckpointed WAL backup verification.
+
 ## [0.3.0] - 2026-12-25 —— W3 Approval Workflow, RBAC Guards & Pluggable Notifier
 
 - Implement complete approval state machine in `lib/store.php` and `public/api.php`: submit (`draft` -> `pending_approval`), routine self-approval (`self_routine`), approver approval (`approver`), mandatory-reason rejection back to `draft` preserving uploaded image (and requiring approver re-approval even if switched back to routine), role-based reschedule (`reschedule` vs `edit_after_approve`), cancel with `dispatching` mutex (409) and unreferenced image cleanup, and selective retry of `failed` targets without re-sending `published` targets.
