@@ -10,7 +10,9 @@ Single-path local scheduler for Facebook & Instagram via Meta Graph API:
   inside a SQLite `BEGIN IMMEDIATE` transaction (`pending` -> `dispatching`).
 - Checks for stale `dispatching` targets (>15 min) and emits an alert without auto-republishing.
 - Only runs recent-duplicate detection on retries (attempt > 1 or prior attempt timestamp),
-  comparing FULL normalized text against the latest 2 posts within a 5-minute window.
+  comparing FULL normalized text against the latest 10 posts within a 5-minute window.
+- If a target already has `remote_post_id` recorded (published remotely before a DB error),
+  marks it `published` directly without calling Graph API again.
 - Handles all 3 FB posting modes (photo+link appended to caption, link-card feed, text-only feed)
   and `META_FB_UNPUBLISHED_TEST_MODE=true` (`published=false`).
 - Handles IG two-step container publish with status polling (up to 30s) before publish;
@@ -52,6 +54,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MAX_ATTEMPTS = 2  # 1 initial attempt + 1 automatic retry
 DUPLICATE_WINDOW_SECONDS = 300  # 5 minutes
+DUPLICATE_FETCH_LIMIT = 10  # fetch recent 10 posts/media to cover same-tick siblings
 STALE_DISPATCHING_SECONDS = 15 * 60  # 15 minutes
 RATE_LIMIT_BACKOFF_SECONDS = 300  # 5 minutes cooldown on rate limit
 IG_POLL_MAX_WAIT_SECONDS = 30.0
@@ -82,9 +85,15 @@ def mask_secrets(text: str) -> str:
     if not text:
         return ""
     out = re.sub(
-        r"(access_token|token|secret|authorization)([=:\s]+)(?:Bearer\s+)?([^\s&\"'<>]+)",
-        r"\1\2***REDACTED***",
+        r"(access_token)\s*=\s*([^\s&\"'<>]+)",
+        r"\1=***REDACTED***",
         text,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"(token|secret|authorization)([=:\s]+)(?:Bearer\s+)?([^\s&\"'<>]{20,})",
+        r"\1\2***REDACTED***",
+        out,
         flags=re.IGNORECASE,
     )
     out = re.sub(r"\bBearer\s+(?!\*\*\*REDACTED\*\*\*)[^\s&\"'<>]+", "Bearer ***REDACTED***", out, flags=re.IGNORECASE)
@@ -152,6 +161,8 @@ def parse_iso_dt(value: str) -> datetime.datetime:
     s = value.strip()
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", s):
+        s = s[:-2] + ":" + s[-2:]
     dt = datetime.datetime.fromisoformat(s)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
@@ -271,7 +282,12 @@ class MetaGraphClient:
 
     def get_recent_fb_posts(self, page_id: str) -> List[Dict[str, Any]]:
         ptok = self.get_page_access_token(page_id)
-        data = self._request("GET", f"{page_id}/posts", {"fields": "id,message,created_time", "limit": "2"}, token=ptok)
+        data = self._request(
+            "GET",
+            f"{page_id}/posts",
+            {"fields": "id,message,created_time", "limit": str(DUPLICATE_FETCH_LIMIT)},
+            token=ptok,
+        )
         return list(data.get("data") or [])
 
     def publish_fb(self, page_id: str, endpoint: str, params: Dict[str, str]) -> str:
@@ -283,7 +299,11 @@ class MetaGraphClient:
         return post_id
 
     def get_recent_ig_media(self, ig_business_id: str) -> List[Dict[str, Any]]:
-        data = self._request("GET", f"{ig_business_id}/media", {"fields": "id,caption,timestamp", "limit": "2"})
+        data = self._request(
+            "GET",
+            f"{ig_business_id}/media",
+            {"fields": "id,caption,timestamp", "limit": str(DUPLICATE_FETCH_LIMIT)},
+        )
         return list(data.get("data") or [])
 
     def create_ig_container(self, ig_business_id: str, image_url: str, caption: str) -> str:
@@ -319,7 +339,7 @@ def find_recent_duplicate(
     text_key = "message" if platform == "fb" else "caption"
     time_key = "created_time" if platform == "fb" else "timestamp"
 
-    for item in recent_items[:2]:
+    for item in recent_items[:DUPLICATE_FETCH_LIMIT]:
         remote_text = normalize_for_dedup(str(item.get(text_key) or ""))
         if not remote_text or remote_text != want_text:
             continue
@@ -372,7 +392,7 @@ def poll_ig_container_ready(
 
 
 def open_db(db_path: pathlib.Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA busy_timeout = 5000;")
@@ -457,7 +477,7 @@ def claim_due_targets(
         rows = conn.execute(
             f"""
             SELECT t.id AS target_id, t.post_id, t.channel_key, t.platform,
-                   t.attempt_count, t.remote_container_id, t.idempotency_key,
+                   t.attempt_count, t.remote_container_id, t.remote_post_id, t.idempotency_key,
                    t.last_attempt_at AS prev_last_attempt_at,
                    t.error_code AS prev_error_code,
                    p.title, p.body, p.ig_body_override, p.link_url,
@@ -554,7 +574,8 @@ def claim_due_targets(
 
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
 
     return claimed, rejected_results
@@ -569,6 +590,8 @@ def release_unprocessed_targets(
     """Release already-claimed but unprocessed targets back to `pending` without consuming an attempt."""
     if not targets:
         return
+    if conn.in_transaction:
+        conn.execute("ROLLBACK")
     conn.execute("BEGIN IMMEDIATE")
     try:
         touched_posts = set()
@@ -592,7 +615,8 @@ def release_unprocessed_targets(
             write_system_audit(conn, pid, "dispatch_fail", "publishing", agg, reason, now_iso)
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
 
 
@@ -654,6 +678,8 @@ def _mark_target_internal_failed(
         safe_msg = f"{safe_msg} (remote_post_id={remote_id})"
     audit_extra = f"（已取得 remote_post_id={remote_id}，請勿重複人工重試）" if remote_id else "（已標失敗防卡住，請人工確認是否已發出）"
     try:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         conn.execute("BEGIN IMMEDIATE")
         try:
             if remote_id:
@@ -692,10 +718,11 @@ def _mark_target_internal_failed(
             conn.execute("COMMIT")
             return True
         except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
             raise
     except Exception as db_exc:
         print(
@@ -727,14 +754,21 @@ def dispatch_single_target(
     platform = str(item["platform"])
     attempt = int(item["attempt_count"])
     is_retry = attempt > 1 or bool(str(item.get("prev_last_attempt_at") or "").strip())
-    remote_id = ""
+    existing_remote_id = str(item.get("remote_post_id") or "").strip()
+    remote_id = existing_remote_id
 
     ch = channels_by_key.get(ch_key)
     try:
-        if not ch:
+        if existing_remote_id:
+            # Already published remotely before a previous DB error — finalize directly without calling Graph API
+            note = (
+                f"{platform.upper()} {ch_key} 已有 remote_post_id={existing_remote_id}（前次遠端已發布、僅寫入失敗），"
+                "直接結案標記為已發布、不再呼叫 Graph API"
+            )
+        elif not ch:
             raise MetaGraphError("UNKNOWN_CHANNEL", f"Channel '{ch_key}' missing from channels.json")
 
-        if platform == "fb":
+        elif platform == "fb":
             if not ch.get("fb_enabled") or not ch.get("fb_page_id"):
                 raise MetaGraphError("FB_DISABLED", f"Channel '{ch_key}' has no enabled fb_page_id")
             page_id = str(ch["fb_page_id"])
@@ -800,11 +834,17 @@ def dispatch_single_target(
 
                 if not reuse_ready:
                     container_id = client.create_ig_container(ig_id, image_url, caption)
-                    conn.execute(
-                        "UPDATE social_post_targets SET remote_container_id = ? WHERE id = ?",
-                        (container_id, tid),
-                    )
-                    conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        conn.execute(
+                            "UPDATE social_post_targets SET remote_container_id = ? WHERE id = ?",
+                            (container_id, tid),
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
                     st = poll_ig_container_ready(
                         client,
                         container_id,
@@ -844,7 +884,8 @@ def dispatch_single_target(
             write_system_audit(conn, pid, "dispatch_ok", "publishing", agg, note, now_iso)
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
 
         return {"target_id": tid, "post_id": pid, "status": "published", "remote_post_id": remote_id}
@@ -866,6 +907,8 @@ def dispatch_single_target(
             decrement_attempt = False
             restore_prev_ts = False
 
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         conn.execute("BEGIN IMMEDIATE")
         try:
             if decrement_attempt:
@@ -928,7 +971,8 @@ def dispatch_single_target(
             )
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
 
         result: Dict[str, Any] = {
@@ -1001,7 +1045,17 @@ def run_dispatch(
                 ORDER BY p.scheduled_at ASC, t.id ASC
                 """
             ).fetchall()
-            due = [dict(r) for r in rows if parse_iso_dt(r["scheduled_at"]) <= now_dt]
+            due = []
+            for r in rows:
+                try:
+                    sched_dt = parse_iso_dt(r["scheduled_at"])
+                except Exception:
+                    bad_msg = f"ALERT: target #{r['target_id']} (post #{r['post_id']}) has unparseable scheduled_at={r['scheduled_at']!r}"
+                    alerts.append(bad_msg)
+                    print(bad_msg, file=sys.stderr)
+                    continue
+                if sched_dt <= now_dt:
+                    due.append(dict(r))
             return {
                 "dry_run": True,
                 "due_count": len(due),
@@ -1137,13 +1191,28 @@ def run_dispatch(
         conn.close()
 
 
-def load_channels_map(repo_root: pathlib.Path, dotenv: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
+def load_channels_map(
+    repo_root: pathlib.Path,
+    dotenv: Dict[str, str],
+    *,
+    allow_example_fallback: bool = False,
+) -> Dict[str, Dict[str, Any]]:
     cfg_dir = get_env("SOCIAL_CONFIG_DIR", "", dotenv).strip()
     if cfg_dir:
         ch_path = pathlib.Path(cfg_dir) / "channels.json"
+        if not ch_path.is_file():
+            raise RuntimeError(f"Missing channels.json in SOCIAL_CONFIG_DIR: {ch_path}")
     else:
         local = repo_root / "config" / "local" / "channels.json"
-        ch_path = local if local.is_file() else (repo_root / "config" / "channels.example.json")
+        if local.is_file():
+            ch_path = local
+        elif allow_example_fallback:
+            ch_path = repo_root / "config" / "channels.example.json"
+        else:
+            raise RuntimeError(
+                "Missing production channels.json (set SOCIAL_CONFIG_DIR or create config/local/channels.json); "
+                "refusing to fall back to channels.example.json outside --dry-run"
+            )
     raw = json.loads(ch_path.read_text(encoding="utf-8"))
     if raw.get("schema_version") != 1:
         raise RuntimeError(f"Incompatible channels.json schema_version in {ch_path}")
@@ -1165,7 +1234,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     now_dt = parse_iso_dt(args.now) if args.now else datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-    channels_by_key = load_channels_map(repo_root, dotenv)
+    try:
+        channels_by_key = load_channels_map(repo_root, dotenv, allow_example_fallback=args.dry_run)
+    except Exception as cfg_exc:
+        print(json.dumps({"ok": False, "error": str(cfg_exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
     unpublished = get_env("META_FB_UNPUBLISHED_TEST_MODE", "true", dotenv).strip().lower() not in ("0", "false", "no")
 
     client = None

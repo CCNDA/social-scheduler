@@ -834,8 +834,16 @@ class TestSocialDispatch(unittest.TestCase):
         except Exception:
             pass
 
-        orig_env = {k: os.environ.get(k) for k in ("SOCIAL_STATE_DIR", "META_SYSTEM_USER_TOKEN_FILE")}
+        cfg_dir = pathlib.Path(self._tmp.name) / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "channels.json").write_text(
+            (ROOT / "config" / "channels.example.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+        orig_env = {k: os.environ.get(k) for k in ("SOCIAL_STATE_DIR", "SOCIAL_CONFIG_DIR", "META_SYSTEM_USER_TOKEN_FILE")}
         os.environ["SOCIAL_STATE_DIR"] = str(self._tmp.name)
+        os.environ["SOCIAL_CONFIG_DIR"] = str(cfg_dir)
         os.environ["META_SYSTEM_USER_TOKEN_FILE"] = str(tok_file)
 
         orig_client_cls = sd.MetaGraphClient
@@ -889,6 +897,215 @@ class TestSocialDispatch(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_retry_after_5min_with_existing_remote_post_id_never_republishes(self):
+        """Cora 2nd review required #1: target with recorded remote_post_id retried >5 min later must NOT call Graph API."""
+        t0 = datetime.datetime(2026, 12, 8, 19, 5, tzinfo=TW)
+        pid = self._insert_post("發出後寫入失敗隔30分重試", "不應重發第二次的內容", "2026-12-08T19:00:00+08:00", [("main", "fb")])
+
+        # Step 1: publish succeeds remotely, DB finalize fails -> marks failed/INTERNAL WITH remote_post_id saved
+        client1 = FakeMetaClient()
+        orig_finalize = sd.finalize_post_status
+        once = {"n": 0}
+
+        def fail_once(conn, post_id, now_iso):
+            once["n"] += 1
+            if once["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_finalize(conn, post_id, now_iso)
+
+        sd.finalize_post_status = fail_once
+        try:
+            sd.run_dispatch(self.db_path, CHANNELS, client1, t0)
+        finally:
+            sd.finalize_post_status = orig_finalize
+
+        # Simulate manual reset to pending 30 minutes later (well past 5-min dedup window)
+        conn = sd.open_db(self.db_path)
+        try:
+            conn.execute("UPDATE social_posts SET status = 'scheduled' WHERE id = ?", (pid,))
+            conn.execute("UPDATE social_post_targets SET target_status = 'pending', attempt_count = 0 WHERE post_id = ?", (pid,))
+            row_before = conn.execute("SELECT remote_post_id FROM social_post_targets WHERE post_id = ?", (pid,)).fetchone()
+            self.assertEqual(row_before["remote_post_id"], "fb_101")
+        finally:
+            conn.close()
+
+        client2 = FakeMetaClient()
+        res = sd.run_dispatch(self.db_path, CHANNELS, client2, t0 + datetime.timedelta(minutes=30))
+        self.assertEqual(len(client2.calls), 0, "Target with existing remote_post_id must NEVER call Graph API again")
+        self.assertEqual(res["results"][0]["status"], "published")
+        self.assertEqual(res["results"][0]["remote_post_id"], "fb_101")
+
+        conn = sd.open_db(self.db_path)
+        try:
+            p = conn.execute("SELECT status FROM social_posts WHERE id = ?", (pid,)).fetchone()
+            t = conn.execute("SELECT target_status, remote_post_id FROM social_post_targets WHERE post_id = ?", (pid,)).fetchone()
+            self.assertEqual(p["status"], "published")
+            self.assertEqual(t["target_status"], "published")
+            self.assertEqual(t["remote_post_id"], "fb_101")
+        finally:
+            conn.close()
+
+    def test_ig_container_update_db_locked_does_not_strand_batch(self):
+        """Cora 2nd review should-fix #2: real DB lock during IG remote_container_id UPDATE must not leave open tx or strand batch."""
+        now_dt = datetime.datetime(2026, 12, 8, 19, 5, tzinfo=TW)
+        p1 = self._insert_post(
+            "IG鎖庫測試",
+            "IG內文",
+            "2026-12-08T19:00:00+08:00",
+            [("main", "ig")],
+            image_url="https://media.example.org/ig_lock.jpg",
+        )
+        p2 = self._insert_post("後續FB不卡住", "FB內文", "2026-12-08T19:01:00+08:00", [("main", "fb")])
+
+        # Hold a real SQLite write lock in a second connection during create_ig_container so UPDATE hits real 'database is locked',
+        # then release lock right after OperationalError so fallback mark + release succeed on clean autocommit connection.
+        blocker = sqlite3.connect(str(self.db_path), isolation_level=None)
+        client = FakeMetaClient()
+        orig_create = client.create_ig_container
+
+        def create_and_lock(ig_id, image_url, caption):
+            cid = orig_create(ig_id, image_url, caption)
+            blocker.execute("BEGIN IMMEDIATE")
+            return cid
+
+        client.create_ig_container = create_and_lock
+
+        orig_open = sd.open_db
+
+        def fast_timeout_open(path):
+            c = orig_open(path)
+            c.execute("PRAGMA busy_timeout = 30;")
+            return c
+
+        orig_mark = sd._mark_target_internal_failed
+
+        def release_blocker_then_mark(*args, **kwargs):
+            if blocker.in_transaction:
+                blocker.execute("ROLLBACK")
+            return orig_mark(*args, **kwargs)
+
+        stderr_buf = io.StringIO()
+        sd.open_db = fast_timeout_open
+        sd._mark_target_internal_failed = release_blocker_then_mark
+        try:
+            with redirect_stderr(stderr_buf):
+                res = sd.run_dispatch(self.db_path, CHANNELS, client, now_dt)
+        finally:
+            if blocker.in_transaction:
+                blocker.execute("ROLLBACK")
+            blocker.close()
+            sd.open_db = orig_open
+            sd._mark_target_internal_failed = orig_mark
+
+        self.assertEqual(res["results"][0]["status"], "failed")
+        self.assertEqual(res["results"][0]["error_code"], "INTERNAL")
+        conn = sd.open_db(self.db_path)
+        try:
+            t1 = conn.execute("SELECT target_status, error_code FROM social_post_targets WHERE post_id = ?", (p1,)).fetchone()
+            t2 = conn.execute("SELECT target_status, attempt_count FROM social_post_targets WHERE post_id = ?", (p2,)).fetchone()
+            self.assertEqual(t1["target_status"], "failed")
+            self.assertEqual(t1["error_code"], "INTERNAL")
+            # Second target must NOT be stranded in dispatching (either published cleanly or released back to pending)
+            self.assertIn(t2["target_status"], ("published", "pending"), f"Second target stranded: {dict(t2)}")
+        finally:
+            conn.close()
+
+    def test_dedup_checks_up_to_10_recent_posts_and_handles_meta_utc_offset(self):
+        """Cora 2nd review should-fix #3 + Meta +0000 timestamp + mask_secrets diagnostic preservation."""
+        self.assertEqual(sd.DUPLICATE_FETCH_LIMIT, 10)
+        now_dt = datetime.datetime(2026, 12, 8, 19, 5, tzinfo=TW)  # 11:05:00+0000
+
+        # Place matching post at position #6 (index 5) out of 10 with Meta's real +0000 offset format
+        recent = [
+            {"id": f"fb_other_{i}", "message": f"同班其他貼文 {i}", "created_time": "2026-12-08T11:04:00+0000"}
+            for i in range(5)
+        ]
+        recent.append({"id": "fb_match_6", "message": "目標全文相同貼文", "created_time": "2026-12-08T11:02:00+0000"})
+        for i in range(4):
+            recent.append({"id": f"fb_tail_{i}", "message": f"更舊貼文 {i}", "created_time": "2026-12-08T11:01:00+0000"})
+
+        dup = sd.find_recent_duplicate(recent, "目標全文相同貼文", now_dt, "fb")
+        self.assertEqual(dup, "fb_match_6", "Dedup must scan up to 10 recent items and parse +0000 timestamps")
+
+        # Verify MetaGraphClient sends limit=10 on GET /posts and /media
+        c = sd.MetaGraphClient("v20.0", "EAAGFAKE_TOKEN_1234567890123456")
+        c._page_tokens["10001"] = "EAAGPAGE_TOKEN_1234567890123456"
+        seen_params = []
+
+        def spy_request(method, path, params=None, token=None):
+            seen_params.append((path, dict(params or {})))
+            return {"data": []}
+
+        c._request = spy_request
+        c.get_recent_fb_posts("10001")
+        c.get_recent_ig_media("20001")
+        self.assertEqual(seen_params[0][1].get("limit"), "10")
+        self.assertEqual(seen_params[1][1].get("limit"), "10")
+
+        # Verify mask_secrets preserves human-readable 190 error message while still redacting real tokens
+        diag = sd.mask_secrets("Error validating access token: Session has expired on Tuesday")
+        self.assertIn("Session has expired", diag)
+        redacted = sd.mask_secrets("access_token=EAAG1234567890abcdef123456 token: 0123456789abcdefghij1234")
+        self.assertNotIn("EAAG1234567890", redacted)
+        self.assertNotIn("0123456789abcdefghij1234", redacted)
+
+    def test_load_channels_map_rejects_example_fallback_outside_dry_run(self):
+        """Cora 2nd review should-fix #4: refuse channels.example.json outside --dry-run."""
+        fake_repo = pathlib.Path(self._tmp.name) / "fake_repo"
+        (fake_repo / "config").mkdir(parents=True)
+        (fake_repo / "config" / "channels.example.json").write_text(
+            (ROOT / "config" / "channels.example.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        orig_cfg = os.environ.pop("SOCIAL_CONFIG_DIR", None)
+        try:
+            with self.assertRaises(RuntimeError):
+                sd.load_channels_map(fake_repo, {}, allow_example_fallback=False)
+            ex = sd.load_channels_map(fake_repo, {}, allow_example_fallback=True)
+            self.assertIn("main", ex)
+        finally:
+            if orig_cfg is not None:
+                os.environ["SOCIAL_CONFIG_DIR"] = orig_cfg
+
+    def test_backup_sqlite_validates_retention_and_cleans_tmp_on_failure(self):
+        """Cora 2nd review should-fix #5 + retention guard."""
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = pathlib.Path(r"C:\Program Files\Git\bin\bash.exe")
+            if git_bash.is_file():
+                bash = str(git_bash)
+        if not bash:
+            self.skipTest("bash not available")
+
+        state_dir = pathlib.Path(self._tmp.name) / "state_ret"
+        backup_dir = pathlib.Path(self._tmp.name) / "backups_ret"
+        state_dir.mkdir()
+        db = state_dir / "social.sqlite"
+        conn = sqlite3.connect(str(db))
+        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        conn.close()
+
+        env = os.environ.copy()
+        env["SOCIAL_STATE_DIR"] = str(state_dir)
+        env["SOCIAL_BACKUP_DIR"] = str(backup_dir)
+        env["SOCIAL_BACKUP_RETENTION"] = "0"
+        r_bad = subprocess.run([bash, str(ROOT / "tools" / "backup_sqlite.sh")], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r_bad.returncode, 0, "SOCIAL_BACKUP_RETENTION=0 must fail")
+
+        # Corrupt DB -> integrity_check or backup fails; trap must leave ZERO .tmp files behind
+        corrupt_dir = pathlib.Path(self._tmp.name) / "state_corrupt"
+        corrupt_bak = pathlib.Path(self._tmp.name) / "backups_corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "social.sqlite").write_bytes(b"NOT A VALID SQLITE FILE" * 100)
+        env2 = os.environ.copy()
+        env2["SOCIAL_STATE_DIR"] = str(corrupt_dir)
+        env2["SOCIAL_BACKUP_DIR"] = str(corrupt_bak)
+        env2["SOCIAL_BACKUP_RETENTION"] = "5"
+        r_corrupt = subprocess.run([bash, str(ROOT / "tools" / "backup_sqlite.sh")], capture_output=True, text=True, env=env2)
+        self.assertNotEqual(r_corrupt.returncode, 0, "Corrupt SQLite file must fail backup")
+        if corrupt_bak.is_dir():
+            self.assertEqual(list(corrupt_bak.glob("*.tmp")), [], "trap must remove leftover .tmp file on failure")
 
 
 if __name__ == "__main__":

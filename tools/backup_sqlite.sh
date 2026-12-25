@@ -1,5 +1,5 @@
 #!/bin/bash
-# Consistent SQLite WAL hot backup with integrity check and 30-day retention.
+# Consistent SQLite WAL hot backup with integrity check and 30-backup retention.
 # NEVER use raw `cp` on an active SQLite WAL database.
 #
 # Usage:
@@ -24,16 +24,24 @@ if [ -f "$REPO_ROOT/.env" ]; then
   while IFS='=' read -r k v; do
     [[ -z "$k" || "$k" =~ ^[[:space:]]*# ]] && continue
     k=$(printf '%s' "$k" | tr -d '[:space:]')
-    v=$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
-    if [ -z "${!k:-}" ]; then
-      export "$k=$v"
-    fi
+    case "$k" in
+      SOCIAL_STATE_DIR|SOCIAL_BACKUP_DIR|SOCIAL_BACKUP_RETENTION)
+        v=$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
+        if [ -z "${!k:-}" ]; then
+          export "$k=$v"
+        fi
+        ;;
+    esac
   done < "$REPO_ROOT/.env"
 fi
 
 STATE_DIR="${SOCIAL_STATE_DIR:-$REPO_ROOT/state}"
 BACKUP_DIR="${SOCIAL_BACKUP_DIR:-$STATE_DIR/backups}"
 RETENTION_COUNT="${SOCIAL_BACKUP_RETENTION:-30}"
+if ! [[ "$RETENTION_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: SOCIAL_BACKUP_RETENTION must be an integer >= 1 (got: $RETENTION_COUNT)" >&2
+  exit 1
+fi
 DB_PATH="$STATE_DIR/social.sqlite"
 
 if [ ! -f "$DB_PATH" ]; then
@@ -53,6 +61,7 @@ if [ -e "$FINAL_DEST" ]; then
   FINAL_DEST="$BACKUP_DIR/social-${STAMP}-${SUFFIX}.sqlite"
 fi
 TMP_DEST="${FINAL_DEST}.$$.tmp"
+trap 'rm -f "${TMP_DEST:-}"' EXIT
 
 if command -v sqlite3 >/dev/null 2>&1; then
   sqlite3 "$DB_PATH" ".timeout 5000" ".backup '$TMP_DEST'"
