@@ -821,3 +821,39 @@ footer {
   .cal-mday { flex-direction: column; align-items: center; justify-content: flex-start; height: 100%; padding: 2px 0; text-align: center; }
   .cal-mcount { font-size: 11px; padding: 0 4px; }
 }
+
+.section-sep { border: 0; border-top: 1px solid var(--line); margin: 22px 0; }
+
+.approval-extra {
+  background: var(--bg);
+  border-left: 3px solid var(--brand);
+  border-radius: 4px;
+  padding: 8px 12px;
+  margin: 0 0 10px;
+}
+.approval-extra .post-card-body { margin-bottom: 0; }
+.approval-extra-lbl {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.approval-link {
+  font-size: 13px;
+  margin: 0 0 10px;
+  word-break: break-all;
+}
+.approval-link a {
+  color: var(--brand);
+  text-decoration: underline;
+}
+.approval-media { margin: 0 0 10px; }
+.approval-thumb {
+  display: block;
+  max-width: min(260px, 100%);
+  max-height: 260px;
+  object-fit: contain;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}

@@ -2,11 +2,9 @@
 declare(strict_types=1);
 
 /**
- * SQLite WAL store, post validation, state transitions, and immutable audit log writer.
- *
- * Implements W2 core CRUD, paragraph normalization, IG 2,200-char & image guardrails,
- * channel/platform enforcement, post-approval edit downgrade (`edit_after_approve`),
- * image orphan reference counting, and weekly/list calendar queries.
+ * SQLite WAL store, post validation, complete W2+W3 approval state machine,
+ * post-approval modification guardrails, reschedule/cancel/retry locking,
+ * image orphan tracking, and immutable audit log queries.
  */
 
 class SocialValidationException extends RuntimeException
@@ -77,9 +75,6 @@ function social_open_db(array $config): PDO
     return $pdo;
 }
 
-/**
- * Normalize post body while preserving paragraph blank lines (`\n\n`).
- */
 function social_normalize_body(string $raw): string
 {
     $text = str_replace(["\r\n", "\r"], "\n", $raw);
@@ -152,8 +147,6 @@ function social_next_updated_at(array $config, string $previousIso): string
 }
 
 /**
- * Parse and normalize a scheduled_at string to ISO 8601 with configured timezone.
- *
  * @param array<string, mixed> $config
  */
 function social_parse_scheduled_at(string $input, array $config): ?string
@@ -188,17 +181,11 @@ function social_parse_scheduled_at(string $input, array $config): ?string
     return null;
 }
 
-/**
- * Compute effective Unicode character count for IG copy.
- */
 function social_effective_ig_body(string $body, string $igOverride): string
 {
     return $igOverride !== '' ? $igOverride : $body;
 }
 
-/**
- * Check whether an image URL is a valid `.jpg` reference for FB/IG publishing or local test preview.
- */
 function social_is_valid_jpg_url(string $url): bool
 {
     if ($url === '') {
@@ -214,8 +201,6 @@ function social_is_valid_jpg_url(string $url): bool
 }
 
 /**
- * Validate and normalize incoming post payload against W1/W2 guardrails and `channels.json` / `roles.json`.
- *
  * @param array<string, mixed> $payload
  * @param array<string, mixed> $config
  * @return array<string, mixed>
@@ -280,7 +265,6 @@ function social_validate_post_payload(array $payload, array $config): array
         $errors[] = '請提供有效的預定發布日期與時間。';
     }
 
-    // Parse targets: accept list of "channel:platform" strings or [["channel_key" => ..., "platform" => ...]]
     $rawTargets = $payload['targets'] ?? [];
     if (!is_array($rawTargets)) {
         $rawTargets = [];
@@ -349,7 +333,6 @@ function social_validate_post_payload(array $payload, array $config): array
         throw new SocialValidationException($errors);
     }
 
-    // Sort targets deterministically for clean comparison
     usort($targets, static fn(array $a, array $b): int => ($a['channel_key'] . ':' . $a['platform']) <=> ($b['channel_key'] . ':' . $b['platform']));
 
     return [
@@ -366,9 +349,6 @@ function social_validate_post_payload(array $payload, array $config): array
     ];
 }
 
-/**
- * Append a row to the immutable `social_audit_logs` table.
- */
 function social_write_audit_log(
     PDO $pdo,
     int $postId,
@@ -396,27 +376,57 @@ function social_write_audit_log(
     ]);
 }
 
-/**
- * Count how many posts currently reference a given `image_object_key`.
- */
 function social_count_image_references(PDO $pdo, string $objectKey, ?int $excludePostId = null): int
 {
     if ($objectKey === '') {
         return 0;
     }
     if ($excludePostId !== null) {
-        $stmt = $pdo->prepare('SELECT COUNT(*) FROM social_posts WHERE image_object_key = :k AND id != :id');
+        $stmt = $pdo->prepare("SELECT COUNT(*) FROM social_posts WHERE image_object_key = :k AND id != :id AND status != 'cancelled'");
         $stmt->execute([':k' => $objectKey, ':id' => $excludePostId]);
     } else {
-        $stmt = $pdo->prepare('SELECT COUNT(*) FROM social_posts WHERE image_object_key = :k');
+        $stmt = $pdo->prepare("SELECT COUNT(*) FROM social_posts WHERE image_object_key = :k AND status != 'cancelled'");
         $stmt->execute([':k' => $objectKey]);
     }
     return (int) $stmt->fetchColumn();
 }
 
+function social_assert_no_dispatching_targets(PDO $pdo, int $postId): void
+{
+    $stmt = $pdo->prepare("SELECT COUNT(*) FROM social_post_targets WHERE post_id = :id AND target_status = 'dispatching'");
+    $stmt->execute([':id' => $postId]);
+    if ((int) $stmt->fetchColumn() > 0) {
+        throw new SocialConflictException('貼文正在發布中，無法取消或修改。');
+    }
+}
+
 /**
- * Fetch a single post with its targets and audit trail.
+ * Enforce editor ownership/routine scope for scheduled/failed post management (spec Section 6).
  *
+ * @param array<string, mixed> $user
+ * @param array<string, mixed> $existing
+ */
+function social_assert_editor_scope(array $user, array $existing, string $actionDesc): void
+{
+    if (($user['role'] ?? '') === 'approver') {
+        return;
+    }
+    $actorEmail = strtolower((string) ($user['email'] ?? ''));
+    $isOwn = strtolower((string) ($existing['created_by'] ?? '')) === $actorEmail;
+    $isRoutine = ((int) ($existing['is_routine'] ?? 0) === 1);
+    if (!$isOwn && !$isRoutine) {
+        throw new SocialAuthException("編輯僅可{$actionDesc}本人建立或例行貼文。");
+    }
+}
+
+function social_post_was_rejected(PDO $pdo, int $postId): bool
+{
+    $stmt = $pdo->prepare("SELECT 1 FROM social_audit_logs WHERE post_id = :id AND action = 'reject' LIMIT 1");
+    $stmt->execute([':id' => $postId]);
+    return $stmt->fetchColumn() !== false;
+}
+
+/**
  * @return array<string, mixed>|null
  */
 function social_get_post(PDO $pdo, int $postId): ?array
@@ -438,14 +448,13 @@ function social_get_post(PDO $pdo, int $postId): ?array
 
     $post['id'] = (int) $post['id'];
     $post['is_routine'] = (int) $post['is_routine'];
+    $post['was_rejected'] = social_post_was_rejected($pdo, $postId);
     $post['targets'] = $targets;
     $post['audit_logs'] = $audits;
     return $post;
 }
 
 /**
- * List posts for weekly calendar, full list view, or approval/audit screens.
- *
  * @param array<string, mixed> $filters
  * @return list<array<string, mixed>>
  */
@@ -503,10 +512,18 @@ function social_list_posts(PDO $pdo, array $filters = []): array
         $targetsByPost[$pid][] = $t;
     }
 
+    $rStmt = $pdo->prepare("SELECT DISTINCT post_id FROM social_audit_logs WHERE action = 'reject' AND post_id IN ({$placeholders})");
+    $rStmt->execute($ids);
+    $rejectedIds = [];
+    foreach ($rStmt->fetchAll() as $r) {
+        $rejectedIds[(int) $r['post_id']] = true;
+    }
+
     foreach ($posts as &$p) {
         $pid = (int) $p['id'];
         $p['id'] = $pid;
         $p['is_routine'] = (int) $p['is_routine'];
+        $p['was_rejected'] = isset($rejectedIds[$pid]);
         $p['targets'] = $targetsByPost[$pid] ?? [];
     }
     unset($p);
@@ -515,8 +532,6 @@ function social_list_posts(PDO $pdo, array $filters = []): array
 }
 
 /**
- * Query recent immutable audit logs joined with post metadata (supports `approval_type=self_routine` & category filter).
- *
  * @param array<string, mixed> $filters
  * @return list<array<string, mixed>>
  */
@@ -537,6 +552,14 @@ function social_list_audit_logs(PDO $pdo, array $filters = []): array
         $where[] = 'a.post_id = :post_id';
         $params[':post_id'] = (int) $filters['post_id'];
     }
+    if (!empty($filters['date_from']) && is_string($filters['date_from'])) {
+        $where[] = 'substr(a.created_at, 1, 10) >= :date_from';
+        $params[':date_from'] = $filters['date_from'];
+    }
+    if (!empty($filters['date_to']) && is_string($filters['date_to'])) {
+        $where[] = 'substr(a.created_at, 1, 10) <= :date_to';
+        $params[':date_to'] = $filters['date_to'];
+    }
 
     $sql = 'SELECT a.*, p.title AS post_title, p.status AS post_status, p.approval_type, p.routine_category, p.scheduled_at
             FROM social_audit_logs a
@@ -544,7 +567,7 @@ function social_list_audit_logs(PDO $pdo, array $filters = []): array
     if ($where !== []) {
         $sql .= ' WHERE ' . implode(' AND ', $where);
     }
-    $sql .= ' ORDER BY a.id DESC LIMIT 100';
+    $sql .= ' ORDER BY a.id DESC LIMIT 200';
 
     $stmt = $pdo->prepare($sql);
     $stmt->execute($params);
@@ -552,7 +575,7 @@ function social_list_audit_logs(PDO $pdo, array $filters = []): array
 }
 
 /**
- * Create a new draft post in a `BEGIN IMMEDIATE` transaction.
+ * Create a new draft post.
  *
  * @param array<string, mixed> $config
  * @param array<string, mixed> $user
@@ -617,16 +640,15 @@ function social_create_post(PDO $pdo, array $config, array $user, array $payload
         return $newId;
     });
 
-    $post = social_get_post($pdo, $postId);
     return [
-        'post' => $post ?? [],
+        'post' => social_get_post($pdo, $postId) ?? [],
         'notice' => '草稿已儲存。',
         'orphaned_image_key' => '',
     ];
 }
 
 /**
- * Update an existing post in a `BEGIN IMMEDIATE` transaction with post-approval downgrade guardrails.
+ * Update an existing post with post-approval downgrade protection (`edit_after_approve`).
  *
  * @param array<string, mixed> $config
  * @param array<string, mixed> $user
@@ -636,14 +658,15 @@ function social_create_post(PDO $pdo, array $config, array $user, array $payload
 function social_update_post(PDO $pdo, array $config, array $user, int $postId, array $payload): array
 {
     social_require_capability($user, 'write');
+    $expectedUpdatedAt = trim((string) ($payload['expected_updated_at'] ?? $payload['updated_at'] ?? ''));
+    if ($expectedUpdatedAt === '') {
+        throw new SocialConflictException('缺少貼文版本時間（expected_updated_at），請重新整理頁面後再儲存。');
+    }
     $clean = social_validate_post_payload($payload, $config);
-    $now = social_now_iso($config);
     $actorEmail = (string) $user['email'];
     $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
 
-    $expectedUpdatedAt = trim((string) ($payload['expected_updated_at'] ?? $payload['updated_at'] ?? ''));
-
-    $txResult = social_tx($pdo, static function () use ($pdo, $config, $postId, $clean, $actorEmail, $actorRole, $expectedUpdatedAt): array {
+    $txResult = social_tx($pdo, static function () use ($pdo, $config, $user, $postId, $clean, $actorEmail, $actorRole, $expectedUpdatedAt): array {
         $orphanedImageKey = '';
         $notice = '貼文已更新。';
 
@@ -652,7 +675,7 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
             throw new SocialNotFoundException("找不到貼文 #{$postId}。");
         }
 
-        if ($expectedUpdatedAt !== '' && (string) $existing['updated_at'] !== $expectedUpdatedAt) {
+        if ((string) $existing['updated_at'] !== $expectedUpdatedAt) {
             throw new SocialConflictException('這篇剛被別人改過，請重新整理後再編輯。');
         }
 
@@ -660,40 +683,19 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
         if (in_array($oldStatus, SOCIAL_LOCKED_EDIT_STATUSES, true)) {
             throw new SocialConflictException("貼文目前狀態為 {$oldStatus}，禁止修改內容或排程時間。");
         }
+        social_assert_no_dispatching_targets($pdo, $postId);
 
-        // Guard: verify no target is currently dispatching
-        $dispStmt = $pdo->prepare("SELECT COUNT(*) FROM social_post_targets WHERE post_id = :id AND target_status = 'dispatching'");
-        $dispStmt->execute([':id' => $postId]);
-        if ((int) $dispStmt->fetchColumn() > 0) {
-            throw new SocialConflictException('貼文正在發布中，無法修改或取消。');
+        if ($oldStatus === 'scheduled') {
+            social_assert_editor_scope($user, $existing, '修改已核可之');
         }
 
-        // Editor scope check for modifying already approved posts (spec Section 6)
-        if ($oldStatus === 'scheduled' && $actorRole === 'editor') {
-            $isOwn = (strtolower((string) $existing['created_by']) === $actorEmail);
-            $isRoutineOld = ((int) $existing['is_routine'] === 1);
-            if (!$isOwn && !$isRoutineOld) {
-                throw new SocialAuthException('編輯僅可修改本人建立或例行類型的已核可貼文。');
-            }
-        }
-
-        $oldTargets = array_map(
-            static fn(array $t): string => $t['channel_key'] . ':' . $t['platform'],
-            $existing['targets']
-        );
+        $oldTargets = array_map(static fn(array $t): string => $t['channel_key'] . ':' . $t['platform'], $existing['targets']);
         sort($oldTargets);
-        $newTargets = array_map(
-            static fn(array $t): string => $t['channel_key'] . ':' . $t['platform'],
-            $clean['targets']
-        );
+        $newTargets = array_map(static fn(array $t): string => $t['channel_key'] . ':' . $t['platform'], $clean['targets']);
         sort($newTargets);
 
         $changedContentFields = [];
-        $contentKeys = [
-            'title', 'body', 'ig_body_override', 'link_url',
-            'image_object_key', 'image_public_url', 'is_routine', 'routine_category',
-        ];
-        foreach ($contentKeys as $ck) {
+        foreach (['title', 'body', 'ig_body_override', 'link_url', 'image_object_key', 'image_public_url', 'is_routine', 'routine_category'] as $ck) {
             if ((string) $existing[$ck] !== (string) $clean[$ck]) {
                 $changedContentFields[] = $ck;
             }
@@ -714,7 +716,6 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
 
         if ($oldStatus === 'scheduled') {
             if ($changedContentFields !== []) {
-                // Mandatory downgrade to draft on any content modification
                 $newStatus = 'draft';
                 $approvedBy = '';
                 $approvedAt = '';
@@ -765,7 +766,7 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
                 approved_at = :approved_at,
                 approval_type = :approval_type,
                 updated_at = :updated_at
-             WHERE id = :id';
+             WHERE id = :id AND updated_at = :expected_updated_at';
         $updParams = [
             ':title' => $clean['title'],
             ':body' => $clean['body'],
@@ -783,11 +784,8 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
             ':approval_type' => $approvalType,
             ':updated_at' => $now,
             ':id' => $postId,
+            ':expected_updated_at' => $expectedUpdatedAt,
         ];
-        if ($expectedUpdatedAt !== '') {
-            $updSql .= ' AND updated_at = :expected_updated_at';
-            $updParams[':expected_updated_at'] = $expectedUpdatedAt;
-        }
         $updStmt = $pdo->prepare($updSql);
         $updStmt->execute($updParams);
         if ($updStmt->rowCount() === 0) {
@@ -795,8 +793,7 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
         }
 
         if ($oldTargets !== $newTargets) {
-            $delT = $pdo->prepare('DELETE FROM social_post_targets WHERE post_id = :id');
-            $delT->execute([':id' => $postId]);
+            $pdo->prepare('DELETE FROM social_post_targets WHERE post_id = :id')->execute([':id' => $postId]);
             $insT = $pdo->prepare(
                 'INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key)
                  VALUES (:post_id, :channel_key, :platform, :target_status, :idempotency_key)'
@@ -812,7 +809,6 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
             }
         }
 
-        // Check if old image was replaced/removed and is now unreferenced
         $oldImageKey = (string) $existing['image_object_key'];
         if ($oldImageKey !== '' && $oldImageKey !== $clean['image_object_key']) {
             if (social_count_image_references($pdo, $oldImageKey, $postId) === 0) {
@@ -827,10 +823,422 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
         ];
     });
 
-    $post = social_get_post($pdo, $postId);
     return [
-        'post' => $post ?? [],
+        'post' => social_get_post($pdo, $postId) ?? [],
         'notice' => $txResult['notice'],
         'orphaned_image_key' => $txResult['orphaned_image_key'],
+    ];
+}
+
+/**
+ * Require a non-empty optimistic-lock timestamp (`expected_updated_at`).
+ */
+function social_require_expected_updated_at(string $expectedUpdatedAt): string
+{
+    $clean = trim($expectedUpdatedAt);
+    if ($clean === '') {
+        throw new SocialConflictException('缺少貼文版本時間（expected_updated_at），請重新整理頁面後再操作。');
+    }
+    return $clean;
+}
+
+/**
+ * Submit a draft post for approver review (`draft` -> `pending_approval`).
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $user
+ * @return array{post: array<string, mixed>, notice: string}
+ */
+function social_submit_post(PDO $pdo, array $config, array $user, int $postId): array
+{
+    social_require_capability($user, 'write');
+    $actorEmail = (string) $user['email'];
+    $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
+
+    social_tx($pdo, static function () use ($pdo, $config, $postId, $actorEmail, $actorRole): void {
+        $existing = social_get_post($pdo, $postId);
+        if ($existing === null) {
+            throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+        if ($existing['status'] !== 'draft') {
+            throw new SocialConflictException("僅「草稿」狀態可送交核可（目前狀態：{$existing['status']}）。");
+        }
+
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+        $pdo->prepare(
+            "UPDATE social_posts
+             SET status = 'pending_approval',
+                 submitted_at = :now,
+                 rejected_reason = '',
+                 updated_by = :actor,
+                 updated_at = :now
+             WHERE id = :id"
+        )->execute([':now' => $now, ':actor' => $actorEmail, ':id' => $postId]);
+
+        social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, 'submit', 'draft', 'pending_approval', '送交主管核可', $now);
+    });
+
+    return [
+        'post' => social_get_post($pdo, $postId) ?? [],
+        'notice' => '已送交核可，等待主管審核。',
+    ];
+}
+
+/**
+ * Approve a post (`draft` or `pending_approval` -> `scheduled`).
+ * - Approver can approve any `draft` or `pending_approval` post (`approval_type = 'approver'`, action `approve_approver`).
+ * - Editor can ONLY self-approve routine (`is_routine = 1`) posts in `draft` when `allow_editor_routine_self_approve = true`
+ *   (`approval_type = 'self_routine'`, action `approve_self`). Non-routine posts by editors are strictly denied (403).
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $user
+ * @return array{post: array<string, mixed>, notice: string}
+ */
+function social_approve_post(PDO $pdo, array $config, array $user, int $postId, string $expectedUpdatedAt): array
+{
+    social_require_capability($user, 'write');
+    $actorEmail = (string) $user['email'];
+    $actorRole = (string) $user['role'];
+
+    $notice = social_tx($pdo, static function () use ($pdo, $config, $user, $postId, $expectedUpdatedAt, $actorEmail, $actorRole): string {
+        $existing = social_get_post($pdo, $postId);
+        if ($existing === null) {
+            throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+
+        // 檢查順序：權限 → 狀態 → 版本（避免無權限的編輯因缺版本拿到 409 而非 403）
+        $isRoutine = ((int) $existing['is_routine'] === 1);
+        if ($actorRole === 'approver') {
+            $approvalType = 'approver';
+            $auditAction = 'approve_approver';
+            $auditNote = $isRoutine ? '主管直接核可例行貼文並排程' : '主管核可非例行貼文並排程';
+            $notice = '已核可並加入排程。';
+        } else {
+            if (!$isRoutine) {
+                throw new SocialAuthException('非例行貼文須由主管核可人審核，編輯不可自行核可。');
+            }
+            if (empty($user['can_self_approve_routine'])) {
+                throw new SocialAuthException('系統目前未開放編輯自核例行貼文，請送交主管核可。');
+            }
+            // 依熊哥 2026-12-25 決議：曾被退回過的貼文（依不可篡改稽核紀錄判斷，不依會被清空的 rejected_reason），
+            // 即使編輯改為例行貼文，仍不得自核，須由主管核可
+            if (social_post_was_rejected($pdo, $postId)) {
+                throw new SocialAuthException('此篇曾被退回，須由主管核可。');
+            }
+            $approvalType = 'self_routine';
+            $auditAction = 'approve_self';
+            $catLabel = $config['roles']['routine_categories_by_key'][$existing['routine_category']] ?? $existing['routine_category'];
+            $auditNote = "編輯例行自核（類別：{$catLabel}）";
+            $notice = '例行貼文已自核並加入排程。';
+        }
+
+        $oldStatus = (string) $existing['status'];
+        if (!in_array($oldStatus, ['draft', 'pending_approval'], true)) {
+            throw new SocialConflictException("貼文目前狀態為 {$oldStatus}，無法核可。");
+        }
+        if ($actorRole !== 'approver' && $oldStatus !== 'draft') {
+            throw new SocialConflictException('編輯僅可於草稿狀態自核例行貼文。');
+        }
+
+        $expected = social_require_expected_updated_at($expectedUpdatedAt);
+        if ((string) $existing['updated_at'] !== $expected) {
+            throw new SocialConflictException('內容已變更，請重新整理後再審。');
+        }
+
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+        $upd = $pdo->prepare(
+            "UPDATE social_posts
+             SET status = 'scheduled',
+                 approved_by = :actor,
+                 approved_at = :now,
+                 approval_type = :approval_type,
+                 rejected_reason = '',
+                 updated_by = :actor,
+                 updated_at = :now
+             WHERE id = :id AND updated_at = :expected_updated_at"
+        );
+        $upd->execute([
+            ':actor' => $actorEmail,
+            ':now' => $now,
+            ':approval_type' => $approvalType,
+            ':id' => $postId,
+            ':expected_updated_at' => $expected,
+        ]);
+        if ($upd->rowCount() === 0) {
+            throw new SocialConflictException('內容已變更，請重新整理後再審。');
+        }
+
+        social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, $auditAction, $oldStatus, 'scheduled', $auditNote, $now);
+        return $notice;
+    });
+
+    return [
+        'post' => social_get_post($pdo, $postId) ?? [],
+        'notice' => $notice,
+    ];
+}
+
+/**
+ * Reject a pending_approval post back to `draft` (approver only; non-empty reason required; image preserved).
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $user
+ * @return array{post: array<string, mixed>, notice: string}
+ */
+function social_reject_post(PDO $pdo, array $config, array $user, int $postId, string $reason, string $expectedUpdatedAt): array
+{
+    social_require_capability($user, 'approve_nonroutine');
+    $cleanReason = trim($reason);
+    if ($cleanReason === '') {
+        throw new SocialValidationException(['退回貼文時必須填寫退回原因。']);
+    }
+    if (mb_strlen($cleanReason, 'UTF-8') > 500) {
+        throw new SocialValidationException(['退回原因不可超過 500 字。']);
+    }
+    $expected = social_require_expected_updated_at($expectedUpdatedAt);
+
+    $actorEmail = (string) $user['email'];
+
+    social_tx($pdo, static function () use ($pdo, $config, $postId, $expected, $actorEmail, $cleanReason): void {
+        $existing = social_get_post($pdo, $postId);
+        if ($existing === null) {
+            throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+        if ((string) $existing['updated_at'] !== $expected) {
+            throw new SocialConflictException('內容已變更，請重新整理後再審。');
+        }
+        if ($existing['status'] !== 'pending_approval') {
+            throw new SocialConflictException("僅「待核可」狀態可退回（目前狀態：{$existing['status']}）。");
+        }
+
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+        // Preserve image_object_key & image_public_url so editor can tweak copy without re-uploading
+        $upd = $pdo->prepare(
+            "UPDATE social_posts
+             SET status = 'draft',
+                 rejected_reason = :reason,
+                 approved_by = '',
+                 approved_at = '',
+                 approval_type = '',
+                 updated_by = :actor,
+                 updated_at = :now
+             WHERE id = :id AND updated_at = :expected_updated_at"
+        );
+        $upd->execute([
+            ':reason' => $cleanReason,
+            ':actor' => $actorEmail,
+            ':now' => $now,
+            ':id' => $postId,
+            ':expected_updated_at' => $expected,
+        ]);
+        if ($upd->rowCount() === 0) {
+            throw new SocialConflictException('內容已變更，請重新整理後再審。');
+        }
+
+        social_write_audit_log($pdo, $postId, $actorEmail, 'approver', 'reject', 'pending_approval', 'draft', "退回原因：{$cleanReason}", $now);
+    });
+
+    return [
+        'post' => social_get_post($pdo, $postId) ?? [],
+        'notice' => '已退回草稿並保留原圖片。',
+    ];
+}
+
+/**
+ * Reschedule a `scheduled` post's publish time (respecting dispatching mutex & role rules).
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $user
+ * @return array{post: array<string, mixed>, notice: string}
+ */
+function social_reschedule_post(PDO $pdo, array $config, array $user, int $postId, string $newScheduledAtInput, string $expectedUpdatedAt): array
+{
+    social_require_capability($user, 'write');
+    $expected = social_require_expected_updated_at($expectedUpdatedAt);
+    $newIso = social_parse_scheduled_at($newScheduledAtInput, $config);
+    if ($newIso === null) {
+        throw new SocialValidationException(['請提供有效的預定發布日期與時間。']);
+    }
+
+    $actorEmail = (string) $user['email'];
+    $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
+
+    $notice = social_tx($pdo, static function () use ($pdo, $config, $user, $postId, $expected, $newIso, $actorEmail, $actorRole): string {
+        $existing = social_get_post($pdo, $postId);
+        if ($existing === null) {
+            throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+        if ((string) $existing['updated_at'] !== $expected) {
+            throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+        }
+        if ($existing['status'] !== 'scheduled') {
+            throw new SocialConflictException("僅「已核可排程」狀態可調整排程時間（目前狀態：{$existing['status']}）。");
+        }
+        social_assert_no_dispatching_targets($pdo, $postId);
+        social_assert_editor_scope($user, $existing, '調整排程時間之');
+
+        $oldIso = (string) $existing['scheduled_at'];
+        $canDirect = ($actorRole === 'approver') || ($actorRole === 'editor' && $existing['approval_type'] === 'self_routine');
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+
+        if ($canDirect) {
+            $upd = $pdo->prepare(
+                'UPDATE social_posts SET scheduled_at = :sched, updated_by = :actor, updated_at = :now WHERE id = :id AND updated_at = :expected_updated_at'
+            );
+            $upd->execute([':sched' => $newIso, ':actor' => $actorEmail, ':now' => $now, ':id' => $postId, ':expected_updated_at' => $expected]);
+            if ($upd->rowCount() === 0) {
+                throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+            }
+            social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, 'reschedule', 'scheduled', 'scheduled', "調整排程時間：{$oldIso} → {$newIso}", $now);
+            return '已更新排程時間。';
+        }
+
+        $upd = $pdo->prepare(
+            "UPDATE social_posts
+             SET scheduled_at = :sched,
+                 status = 'draft',
+                 approved_by = '',
+                 approved_at = '',
+                 approval_type = '',
+                 updated_by = :actor,
+                 updated_at = :now
+             WHERE id = :id AND updated_at = :expected_updated_at"
+        );
+        $upd->execute([':sched' => $newIso, ':actor' => $actorEmail, ':now' => $now, ':id' => $postId, ':expected_updated_at' => $expected]);
+        if ($upd->rowCount() === 0) {
+            throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+        }
+        social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, 'edit_after_approve', 'scheduled', 'draft', "編輯改動主管核可貼文時間（{$oldIso} → {$newIso}），退回草稿重審", $now);
+        return '此貼文由主管核可，調整時間後已退回草稿，須重新送審。';
+    });
+
+    return [
+        'post' => social_get_post($pdo, $postId) ?? [],
+        'notice' => $notice,
+    ];
+}
+
+/**
+ * Cancel a post prior to publish (`draft`/`pending_approval`/`scheduled` -> `cancelled`),
+ * guarding against `dispatching` targets and flagging unreferenced image for cleanup.
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $user
+ * @return array{post: array<string, mixed>, notice: string, orphaned_image_key: string}
+ */
+function social_cancel_post(PDO $pdo, array $config, array $user, int $postId, string $note = '', string $expectedUpdatedAt = ''): array
+{
+    social_require_capability($user, 'write');
+    $expected = social_require_expected_updated_at($expectedUpdatedAt);
+    $actorEmail = (string) $user['email'];
+    $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
+
+    $orphanedImageKey = social_tx($pdo, static function () use ($pdo, $config, $user, $postId, $expected, $note, $actorEmail, $actorRole): string {
+        $existing = social_get_post($pdo, $postId);
+        if ($existing === null) {
+            throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+        if ((string) $existing['updated_at'] !== $expected) {
+            throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+        }
+        $oldStatus = (string) $existing['status'];
+        if (!in_array($oldStatus, ['draft', 'pending_approval', 'scheduled'], true)) {
+            throw new SocialConflictException("貼文目前狀態為 {$oldStatus}，無法取消排程。");
+        }
+        social_assert_no_dispatching_targets($pdo, $postId);
+        social_assert_editor_scope($user, $existing, '取消');
+
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+        $upd = $pdo->prepare(
+            "UPDATE social_posts SET status = 'cancelled', updated_by = :actor, updated_at = :now WHERE id = :id AND updated_at = :expected_updated_at"
+        );
+        $upd->execute([':actor' => $actorEmail, ':now' => $now, ':id' => $postId, ':expected_updated_at' => $expected]);
+        if ($upd->rowCount() === 0) {
+            throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+        }
+
+        $pdo->prepare(
+            "UPDATE social_post_targets SET target_status = 'cancelled' WHERE post_id = :id AND target_status = 'pending'"
+        )->execute([':id' => $postId]);
+
+        $orphaned = '';
+        $imgKey = (string) $existing['image_object_key'];
+        if ($imgKey !== '' && social_count_image_references($pdo, $imgKey, $postId) === 0) {
+            $orphaned = $imgKey;
+        }
+
+        $cleanNote = trim($note) !== '' ? '取消原因：' . trim($note) : '取消貼文排程';
+        social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, 'cancel', $oldStatus, 'cancelled', $cleanNote, $now);
+        return $orphaned;
+    });
+
+    return [
+        'post' => social_get_post($pdo, $postId) ?? [],
+        'notice' => '已取消排程。',
+        'orphaned_image_key' => $orphanedImageKey,
+    ];
+}
+
+/**
+ * Retry ONLY `failed` targets on a `partial_failed` / `failed` post (never resets `published` targets!).
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $user
+ * @return array{post: array<string, mixed>, notice: string, retried_count: int}
+ */
+function social_retry_post(PDO $pdo, array $config, array $user, int $postId, string $expectedUpdatedAt): array
+{
+    social_require_capability($user, 'write');
+    $expected = social_require_expected_updated_at($expectedUpdatedAt);
+    $actorEmail = (string) $user['email'];
+    $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';
+
+    $retried = social_tx($pdo, static function () use ($pdo, $config, $user, $postId, $expected, $actorEmail, $actorRole): int {
+        $existing = social_get_post($pdo, $postId);
+        if ($existing === null) {
+            throw new SocialNotFoundException("找不到貼文 #{$postId}。");
+        }
+        if ((string) $existing['updated_at'] !== $expected) {
+            throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+        }
+        $oldStatus = (string) $existing['status'];
+        if (!in_array($oldStatus, ['partial_failed', 'failed'], true)) {
+            throw new SocialConflictException("僅失敗或部分失敗的貼文可重新排程重試（目前狀態：{$oldStatus}）。");
+        }
+        social_assert_no_dispatching_targets($pdo, $postId);
+        social_assert_editor_scope($user, $existing, '重試');
+
+        // Reset ONLY `failed` targets to `pending`; `published` targets MUST remain untouched.
+        $updT = $pdo->prepare(
+            "UPDATE social_post_targets
+             SET target_status = 'pending',
+                 attempt_count = 0,
+                 error_code = '',
+                 error_message = ''
+             WHERE post_id = :id AND target_status = 'failed'"
+        );
+        $updT->execute([':id' => $postId]);
+        $count = $updT->rowCount();
+        if ($count === 0) {
+            throw new SocialConflictException('找不到可重試的失敗目標。');
+        }
+
+        $now = social_next_updated_at($config, (string) $existing['updated_at']);
+        $upd = $pdo->prepare(
+            "UPDATE social_posts SET status = 'scheduled', updated_by = :actor, updated_at = :now WHERE id = :id AND updated_at = :expected_updated_at"
+        );
+        $upd->execute([':actor' => $actorEmail, ':now' => $now, ':id' => $postId, ':expected_updated_at' => $expected]);
+        if ($upd->rowCount() === 0) {
+            throw new SocialConflictException('內容已變更，請重新整理後再操作。');
+        }
+
+        social_write_audit_log($pdo, $postId, $actorEmail, $actorRole, 'retry', $oldStatus, 'scheduled', "人工重試 {$count} 個失敗目標（已發布目標不重發）", $now);
+        return $count;
+    });
+
+    return [
+        'post' => social_get_post($pdo, $postId) ?? [],
+        'notice' => "已將 {$retried} 個失敗目標重新排入發布佇列。",
+        'retried_count' => $retried,
     ];
 }

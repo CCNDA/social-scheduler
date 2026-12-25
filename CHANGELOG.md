@@ -5,6 +5,14 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.3.0] - 2026-12-25 —— W3 Approval Workflow, RBAC Guards & Pluggable Notifier
+
+- Implement complete approval state machine in `lib/store.php` and `public/api.php`: submit (`draft` -> `pending_approval`), routine self-approval (`self_routine`), approver approval (`approver`), mandatory-reason rejection back to `draft` preserving uploaded image (and requiring approver re-approval even if switched back to routine), role-based reschedule (`reschedule` vs `edit_after_approve`), cancel with `dispatching` mutex (409) and unreferenced image cleanup, and selective retry of `failed` targets without re-sending `published` targets.
+- Implement pluggable review notifier (`lib/notifier.php`) supporting `none`, `webhook`, `email`, and `telegram` strictly as plain text summary + platform review URL (no external approve buttons bypassing SSO, with token masking).
+- Extend `public/index.php` and `public/assets/app.js` with editor submit/self-approve primary actions, approval queue actions, and `self_routine` / `routine_category` immutable audit log filtering.
+- Add automated W3 tests (`tests/test_auth.php`, `tests/test_w3_workflow.php`) covering all 4 roles, `service_token` 403 enforcement across every write endpoint, state transitions, rejected-post self-approve guard, notifier contract, and DB trigger immutability.
+- Enforce mandatory `expected_updated_at` optimistic locking directly in `lib/store.php` `social_update_post()`, unify all W3 workflow mutations onto `social_tx()` + `social_next_updated_at()`, and add unit tests for missing/blank `expected_updated_at` and blank `ig_body_override` boundaries.
+
 ## [0.2.1] - 2026-12-25 —— W2 Month Calendar View
 
 - Add a Monday-first month view to the publishing calendar (`月檢視`, alongside week and list views): 7 columns at every width, up to 3 posts per day with status colour and `+N` overflow on desktop, date + post count only on phones (no horizontal scroll at 320px); tapping a date jumps to that week, tapping a post opens it in the editor.

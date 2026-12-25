@@ -117,6 +117,26 @@ try {
     }
     assert_true($igLongBlocked, 'IG effective copy > 2200 Unicode chars must be blocked');
 
+    // Explicit empty string or whitespace-only ig_body_override falls back to main body and must also be blocked on IG
+    foreach (['', "   \n\t  "] as $blankOverride) {
+        $igBlankOverrideBlocked = false;
+        try {
+            social_create_post($pdo, $config, $editor, [
+                'title' => 'IG空白覆寫超長測試',
+                'body' => $longBody,
+                'ig_body_override' => $blankOverride,
+                'is_routine' => 1,
+                'routine_category' => 'event_digest',
+                'scheduled_at' => '2026-12-10 19:00',
+                'image_object_key' => 'social/20261208-aaaaaaaaaaaa.jpg',
+                'targets' => ['main:fb', 'main:ig'],
+            ]);
+        } catch (SocialValidationException $e) {
+            $igBlankOverrideBlocked = str_contains($e->getMessage(), '2,200');
+        }
+        assert_true($igBlankOverrideBlocked, 'IG with empty/whitespace ig_body_override and 2201-char body must be blocked');
+    }
+
     // Same 2,201-char FB body passes when concise ig_body_override is provided;
     // spoofed image_public_url is ignored and derived authoritatively on the server.
     $resOverride = social_create_post($pdo, $config, $editor, [
@@ -223,6 +243,7 @@ try {
         'routine_category' => 'reading_group',
         'scheduled_at' => '2026-12-10 21:00',
         'targets' => ['main:fb', 'main:ig'],
+        'expected_updated_at' => $post1['updated_at'],
     ]);
     assert_true($resTimeByEd['post']['status'] === 'draft', 'Editor rescheduling approver-approved post downgrades to draft');
     assert_true($resTimeByEd['post']['approved_by'] === '', 'approved_by cleared on downgrade');
@@ -243,6 +264,7 @@ try {
         'routine_category' => 'reading_group',
         'scheduled_at' => '2026-12-11 19:00',
         'targets' => ['main:fb', 'main:ig'],
+        'expected_updated_at' => $resTimeByEd['post']['updated_at'],
     ]);
     assert_true($resTimeByApp['post']['status'] === 'scheduled', 'Approver pure reschedule preserves scheduled status');
     assert_true($resTimeByApp['post']['audit_logs'][0]['action'] === 'reschedule', 'Audit log records reschedule');
@@ -259,6 +281,7 @@ try {
         'routine_category' => 'reading_group',
         'scheduled_at' => '2026-12-11 19:00',
         'targets' => ['main:fb', 'main:ig'],
+        'expected_updated_at' => $resTimeByApp['post']['updated_at'],
     ]);
     assert_true($resImgSwap['post']['status'] === 'draft', 'Content/image edit on scheduled post forces draft');
     assert_true($resImgSwap['orphaned_image_key'] === 'social/20261208-111111111111.jpg', 'Replaced unreferenced image key flagged for cleanup');
@@ -274,6 +297,7 @@ try {
             'is_routine' => 0,
             'scheduled_at' => '2026-12-16 12:00',
             'targets' => ['events:fb'],
+            'expected_updated_at' => $post2['updated_at'],
         ]);
     } catch (SocialConflictException) {
         $conflictBlocked = true;
@@ -298,6 +322,7 @@ try {
             'is_routine' => 0,
             'scheduled_at' => '2026-12-18 10:00',
             'targets' => ['events:fb'],
+            'expected_updated_at' => '2026-12-18T10:00:00.000000+08:00',
         ]);
     } catch (SocialNotFoundException) {
         $notFoundCaught = true;
@@ -315,8 +340,34 @@ try {
     $post3 = $resAfterErr['post'];
     assert_true($post3['id'] > 0, 'Same PDO connection can create a post right after failed update');
 
-    // 11. Optimistic locking: concurrent edits on same post return 409 without overwriting
+    // 11. Optimistic locking: missing/blank expected_updated_at rejected at store layer (PR #2 review follow-up)
     $seenUpdatedAt = (string) $post3['updated_at'];
+    foreach ([null, '', '   '] as $missingVer) {
+        $missingVerBlocked = false;
+        $payloadNoVer = [
+            'title' => '未帶版本時間覆寫測試',
+            'body' => $post3['body'],
+            'is_routine' => 0,
+            'scheduled_at' => '2026-12-18 12:00',
+            'targets' => ['events:fb'],
+        ];
+        if ($missingVer !== null) {
+            $payloadNoVer['expected_updated_at'] = $missingVer;
+        }
+        try {
+            social_update_post($pdo, $config, $editor, $post3['id'], $payloadNoVer);
+        } catch (SocialConflictException $e) {
+            $missingVerBlocked = str_contains($e->getMessage(), 'expected_updated_at');
+        }
+        assert_true($missingVerBlocked, 'Direct social_update_post without non-empty expected_updated_at must throw SocialConflictException');
+    }
+    $unchangedPost3 = social_get_post($pdo, $post3['id']);
+    assert_true(
+        $unchangedPost3 !== null && $unchangedPost3['title'] === $post3['title'],
+        'Post must remain unchanged when store rejects missing expected_updated_at'
+    );
+
+    // Concurrent edits on same post return 409 without overwriting
     $resEditA = social_update_post($pdo, $config, $editor, $post3['id'], [
         'title' => '編輯 A 修改後的標題',
         'body' => $post3['body'],
