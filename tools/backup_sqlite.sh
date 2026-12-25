@@ -6,7 +6,16 @@
 #   SOCIAL_STATE_DIR=/srv/social-scheduler/state \
 #   SOCIAL_BACKUP_DIR=/srv/social-scheduler/backups \
 #   bash tools/backup_sqlite.sh
+#
+# Restore procedure (see README.md for full guide):
+#   1. Stop dispatcher cron and php-fpm
+#   2. Move existing social.sqlite, social.sqlite-wal, social.sqlite-shm aside
+#   3. Copy verified backup file into place as social.sqlite
+#   4. Verify `PRAGMA integrity_check;` returns `ok`
+#   5. Fix ownership/permissions (chown / chmod 600 or 640)
+#   6. Restart php-fpm and dispatcher cron
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -33,9 +42,17 @@ if [ ! -f "$DB_PATH" ]; then
 fi
 
 mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
 STAMP="$(date +%Y%m%d-%H%M%S)"
-TMP_DEST="$BACKUP_DIR/.social-${STAMP}.sqlite.tmp"
 FINAL_DEST="$BACKUP_DIR/social-${STAMP}.sqlite"
+if [ -e "$FINAL_DEST" ]; then
+  SUFFIX=1
+  while [ -e "$BACKUP_DIR/social-${STAMP}-${SUFFIX}.sqlite" ]; do
+    SUFFIX=$((SUFFIX + 1))
+  done
+  FINAL_DEST="$BACKUP_DIR/social-${STAMP}-${SUFFIX}.sqlite"
+fi
+TMP_DEST="${FINAL_DEST}.$$.tmp"
 
 if command -v sqlite3 >/dev/null 2>&1; then
   sqlite3 "$DB_PATH" ".timeout 5000" ".backup '$TMP_DEST'"

@@ -45,6 +45,36 @@ cp config/roles.example.json config/local/roles.json
 - **W1 互動式畫面草圖**（支援離線瀏覽與主題切換預覽）：[docs/wireframe-w1.html](docs/wireframe-w1.html)
 - **版本與發版檢查**：執行 `bash tools/check.sh`（涵蓋語法、測試、設定範本驗證與 `VERSION`／`CHANGELOG.md` 一致性）。
 
+## 資料庫熱備份與還原步驟（SQLite WAL）
+
+- **每日熱備份**（禁止對啟用 WAL 的 SQLite 直接 `cp`）：
+  ```bash
+  SOCIAL_STATE_DIR=/srv/social-scheduler/state \
+  SOCIAL_BACKUP_DIR=/srv/social-scheduler/backups \
+  bash tools/backup_sqlite.sh
+  ```
+  腳本以 `umask 077` 與 `install -d -m 700` 建立備份目錄，透過 SQLite backup API 產出一致快照並執行 `PRAGMA integrity_check;` 驗證為 `ok` 後才落盤，預設保留最新 30 份。
+
+- **災難還原步驟**：
+  1. 暫停排程（註解 `tools/social_dispatch.py` 的 cron）並停止 Web PHP-FPM（例如 `sudo systemctl stop php8.3-fpm`），確保沒有程序寫入。
+  2. 將現有資料庫與 WAL 附屬檔整組移至旁邊留存（切勿只蓋掉主檔而殘留舊 `-wal`/`-shm`）：
+     ```bash
+     TS=$(date +%Y%m%d-%H%M%S)
+     mkdir -p /srv/social-scheduler/state/pre-restore-$TS
+     mv /srv/social-scheduler/state/social.sqlite* /srv/social-scheduler/state/pre-restore-$TS/
+     ```
+  3. 放回要還原的備份檔並驗證完整性：
+     ```bash
+     cp /srv/social-scheduler/backups/social-YYYYMMDD-HHMMSS.sqlite /srv/social-scheduler/state/social.sqlite
+     sqlite3 /srv/social-scheduler/state/social.sqlite "PRAGMA integrity_check;"   # 須回 ok
+     ```
+  4. 校正擁有者與權限（依實際 Web／排程帳號調整）：
+     ```bash
+     sudo chown www-data:www-data /srv/social-scheduler/state/social.sqlite
+     sudo chmod 660 /srv/social-scheduler/state/social.sqlite
+     ```
+  5. 重啟 PHP-FPM（`sudo systemctl start php8.3-fpm`）並開啟排程，確認介面可正常讀取貼文與稽核紀錄。
+
 ## 安全與版控原則
 
 - 所有正式設定與金鑰嚴禁提交至公開倉庫；CI 內建 `gitleaks` 掃描。

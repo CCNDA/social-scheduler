@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """
-W4 automated tests for tools/social_dispatch.py:
-- Atomic SQLite claim lock (no double dispatch)
-- Latest 2 posts + 5-minute duplicate window prevention (FB & IG)
-- All 3 Facebook posting modes (photo+link appended, link-card feed, text-only) + unpublished test mode
-- Instagram two-step container publish + existing container status inspection on retry
-- Automatic retry cap (max 2 attempts = 1 initial + 1 retry) & partial_failed aggregation
-- Token/secret masking in SQLite error_message and audit logs
-- --dry-run makes zero API calls and leaves DB state untouched
+W4 automated tests for tools/social_dispatch.py and tools/backup_sqlite.sh:
+- SQL-level W3 approval re-verification (draft/pending/unapproved/rejected self_routine/non-routine self_routine blocked)
+- Atomic SQLite claim lock (no double dispatch) & --dry-run
+- Retry-only full-text 5-minute duplicate guard (including >5 min negative control & shared-40-char-prefix distinct posts)
+- All 3 Facebook posting modes + unpublished test mode + Authorization: Bearer header (no token in GET query)
+- Fatal auth/permission errors (190, 10, 102, 200) immediate abort, release remaining targets, zero attempt consumption, stderr alert
+- Rate-limit errors (4, 17, 32, 613) cooldown backoff without consuming retry attempts
+- Non-MetaGraphError exception isolation (INTERNAL failed, batch continues) & stale dispatching (>15 min) alert-only watchdog
+- Token file permission validation (chmod 600 + owner uid)
+- Instagram two-step container polling (IN_PROGRESS -> FINISHED; timeout/9007 not consuming attempt; PUBLISHED resolves real media_id)
+- Automatic retry cap (max 2 attempts) & partial_failed aggregation & secret masking
+- backup_sqlite.sh WAL uncheckpointed hot backup + integrity_check + same-second non-overwrite
 """
 from __future__ import annotations
 
 import datetime
+import io
+import os
 import pathlib
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from contextlib import redirect_stderr
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -33,16 +43,27 @@ class FakeMetaClient(sd.MetaGraphClient):
         self.recent_fb = []
         self.recent_ig = []
         self.container_statuses = {}
+        self.container_status_seq = {}
         self.fail_next_fb = None
+        self.fail_fb_queue = []
         self.fail_next_ig_publish = None
+        self.raise_on_recent_fb = None
         self.next_id = 100
 
     def get_recent_fb_posts(self, page_id):
         self.calls.append(("get_recent_fb_posts", page_id))
+        if self.raise_on_recent_fb:
+            err = self.raise_on_recent_fb
+            self.raise_on_recent_fb = None
+            raise err
         return list(self.recent_fb)
 
     def publish_fb(self, page_id, endpoint, params):
         self.calls.append(("publish_fb", page_id, endpoint, dict(params)))
+        if self.fail_fb_queue:
+            err = self.fail_fb_queue.pop(0)
+            if err is not None:
+                raise err
         if self.fail_next_fb:
             err = self.fail_next_fb
             self.fail_next_fb = None
@@ -61,6 +82,9 @@ class FakeMetaClient(sd.MetaGraphClient):
 
     def get_ig_container_status(self, container_id):
         self.calls.append(("get_ig_container_status", container_id))
+        seq = self.container_status_seq.get(container_id)
+        if seq:
+            return seq.pop(0)
         return self.container_statuses.get(container_id, "FINISHED")
 
     def publish_ig_container(self, ig_business_id, container_id):
@@ -104,7 +128,27 @@ class TestSocialDispatch(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _insert_scheduled(self, title, body, scheduled_at, targets, link_url="", image_url="", ig_override=""):
+    def _insert_post(
+        self,
+        title,
+        body,
+        scheduled_at,
+        targets,
+        *,
+        status="scheduled",
+        is_routine=1,
+        approval_type="self_routine",
+        approved_by="ed@example.org",
+        approved_at="2026-12-08T10:00:00+08:00",
+        link_url="",
+        image_url="",
+        ig_override="",
+        target_status="pending",
+        attempt_count=0,
+        last_attempt_at="",
+        remote_container_id="",
+        add_reject_audit=False,
+    ):
         conn = sd.open_db(self.db_path)
         try:
             cur = conn.execute(
@@ -113,16 +157,42 @@ class TestSocialDispatch(unittest.TestCase):
                     title, body, ig_body_override, link_url, image_object_key, image_public_url,
                     is_routine, routine_category, status, scheduled_at,
                     created_by, updated_by, approved_by, approved_at, approval_type, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, 'event_digest', 'scheduled', ?, 'ed@example.org', 'ed@example.org',
-                          'ed@example.org', '2026-12-08T10:00:00+08:00', 'self_routine', '2026-12-08T10:00:00+08:00', '2026-12-08T10:00:00+08:00')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'event_digest', ?, ?, 'ed@example.org', 'ed@example.org',
+                          ?, ?, ?, '2026-12-08T10:00:00+08:00', '2026-12-08T10:00:00+08:00')
                 """,
-                (title, body, ig_override, link_url, "social/20261208-a1b2c3d4e5f6.jpg" if image_url else "", image_url, scheduled_at),
+                (
+                    title,
+                    body,
+                    ig_override,
+                    link_url,
+                    "social/20261208-a1b2c3d4e5f6.jpg" if image_url else "",
+                    image_url,
+                    is_routine,
+                    status,
+                    scheduled_at,
+                    approved_by,
+                    approved_at,
+                    approval_type,
+                ),
             )
             pid = cur.lastrowid
             for ch, plat in targets:
                 conn.execute(
-                    "INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key) VALUES (?, ?, ?, 'pending', ?)",
-                    (pid, ch, plat, f"post_{pid}_{ch}_{plat}"),
+                    """
+                    INSERT INTO social_post_targets (
+                        post_id, channel_key, platform, target_status, idempotency_key,
+                        attempt_count, last_attempt_at, remote_container_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, ch, plat, target_status, f"post_{pid}_{ch}_{plat}", attempt_count, last_attempt_at, remote_container_id),
+                )
+            if add_reject_audit:
+                conn.execute(
+                    """
+                    INSERT INTO social_audit_logs (post_id, actor_email, actor_role, action, from_status, to_status, note, created_at)
+                    VALUES (?, 'boss@example.org', 'approver', 'reject', 'pending_approval', 'draft', '退回重寫', '2026-12-08T09:00:00+08:00')
+                    """,
+                    (pid,),
                 )
             conn.commit()
             return pid
@@ -135,7 +205,6 @@ class TestSocialDispatch(unittest.TestCase):
         self.assertEqual(p1["caption"], "看活動\n\nhttps://example.org/a")
         self.assertEqual(p1["published"], "false")
 
-        # Do not duplicate link if already present in body
         ep1b, p1b = sd.build_fb_payload({"body": "詳見 https://example.org/a", "link_url": "https://example.org/a", "image_public_url": "https://media.example.org/x.jpg"}, False)
         self.assertEqual(ep1b, "photos")
         self.assertEqual(p1b["caption"], "詳見 https://example.org/a")
@@ -149,9 +218,16 @@ class TestSocialDispatch(unittest.TestCase):
         self.assertEqual(ep3, "feed")
         self.assertNotIn("link", p3)
 
+    def test_bearer_auth_header_not_in_get_query(self):
+        c = sd.MetaGraphClient("v20.0", "EAAGMYSECRETTOKEN999999999999")
+        req = c._build_request("GET", "10001/posts", {"fields": "id,message", "limit": "2"})
+        self.assertNotIn("access_token", req.full_url)
+        self.assertNotIn("EAAGMYSECRETTOKEN", req.full_url)
+        self.assertEqual(req.get_header("Authorization"), "Bearer EAAGMYSECRETTOKEN999999999999")
+
     def test_atomic_claim_and_dry_run(self):
-        self._insert_scheduled("準時貼文", "文案內容", "2026-12-08T19:00:00+08:00", [("events", "fb")])
-        self._insert_scheduled("未來貼文", "還沒到點", "2026-12-08T21:00:00+08:00", [("events", "fb")])
+        self._insert_post("準時貼文", "文案內容", "2026-12-08T19:00:00+08:00", [("events", "fb")])
+        self._insert_post("未來貼文", "還沒到點", "2026-12-08T21:00:00+08:00", [("events", "fb")])
         now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
 
         dry = sd.run_dispatch(self.db_path, CHANNELS, None, now, dry_run=True)
@@ -159,26 +235,341 @@ class TestSocialDispatch(unittest.TestCase):
 
         conn = sd.open_db(self.db_path)
         try:
-            first = sd.claim_due_targets(conn, now)
-            second = sd.claim_due_targets(conn, now)
+            first, rej1 = sd.claim_due_targets(conn, now)
+            second, rej2 = sd.claim_due_targets(conn, now)
             self.assertEqual(len(first), 1)
+            self.assertEqual(len(rej1), 0)
             self.assertEqual(len(second), 0, "Second concurrent claim must receive 0 targets")
+            self.assertEqual(len(rej2), 0)
         finally:
             conn.close()
 
-    def test_duplicate_prevention_within_5_minutes(self):
-        self._insert_scheduled("防重發測試", "這是測試文案前綴用來檢查五分鐘內是否已發過", "2026-12-08T19:00:00+08:00", [("events", "fb")])
+    def test_approval_recheck_blocks_non_scheduled_and_unapproved_and_rejected_self_routine(self):
+        """Item 1 + Item 8 negative controls: non-scheduled & unapproved posts must NEVER publish."""
+        now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
+        # Non-scheduled statuses
+        self._insert_post("草稿", "草稿不該發", "2026-12-08T18:00:00+08:00", [("events", "fb")], status="draft")
+        self._insert_post("待審", "待審不該發", "2026-12-08T18:00:00+08:00", [("events", "fb")], status="pending_approval")
+        # (a) scheduled but empty approval_type / approved_by / approved_at
+        pid_empty = self._insert_post(
+            "缺核可", "缺核可不該發", "2026-12-08T18:00:00+08:00", [("events", "fb")],
+            approval_type="", approved_by="", approved_at="",
+        )
+        # (b) scheduled + self_routine, but audit log has a prior reject
+        pid_rej = self._insert_post(
+            "退回後自核", "退回自核不該發", "2026-12-08T18:00:00+08:00", [("events", "fb")],
+            is_routine=1, approval_type="self_routine", add_reject_audit=True,
+        )
+        # (c) scheduled + is_routine=0 marked as self_routine
+        pid_nonr = self._insert_post(
+            "非例行自核", "非例行自核不該發", "2026-12-08T18:00:00+08:00", [("events", "fb")],
+            is_routine=0, approval_type="self_routine",
+        )
+        # Valid approver-approved post (even with prior reject -> approver approval IS valid)
+        pid_ok = self._insert_post(
+            "主管核可", "主管核可應發", "2026-12-08T18:00:00+08:00", [("events", "fb")],
+            is_routine=0, approval_type="approver", approved_by="boss@example.org", add_reject_audit=True,
+        )
+
+        # --dry-run must see only the 1 valid post
+        dry = sd.run_dispatch(self.db_path, CHANNELS, None, now, dry_run=True)
+        self.assertEqual([d["post_id"] for d in dry["due"]], [pid_ok])
+
+        client = FakeMetaClient()
+        res = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertEqual(res["claimed_count"], 1)
+        self.assertEqual(res["rejected_unapproved_count"], 3)
+        fb_pubs = [c for c in client.calls if c[0] == "publish_fb"]
+        self.assertEqual(len(fb_pubs), 1, "Only the valid approver-approved post may publish")
+
+        conn = sd.open_db(self.db_path)
+        try:
+            for bad_pid in (pid_empty, pid_rej, pid_nonr):
+                trow = conn.execute("SELECT target_status, error_code FROM social_post_targets WHERE post_id = ?", (bad_pid,)).fetchone()
+                prow = conn.execute("SELECT status FROM social_posts WHERE id = ?", (bad_pid,)).fetchone()
+                arow = conn.execute("SELECT action, note FROM social_audit_logs WHERE post_id = ? AND action = 'dispatch_fail'", (bad_pid,)).fetchone()
+                self.assertEqual(trow["target_status"], "failed")
+                self.assertEqual(trow["error_code"], "NOT_APPROVED")
+                self.assertEqual(prow["status"], "failed")
+                self.assertIsNotNone(arow)
+                self.assertIn("NOT_APPROVED", arow["note"])
+        finally:
+            conn.close()
+
+    def test_dedup_only_on_retry_and_full_text_and_5min_window_boundary(self):
+        """Item 4 + Item 8: shared 40-char prefix distinct posts publish; >5 min publishes; retry exact match skips."""
         now = datetime.datetime(2026, 12, 8, 19, 2, 0, tzinfo=TW)
+        prefix = "【協會每週活動快訊】歡迎各位弟兄姊妹踴躍報名參加本週線上聚會，詳細資訊請見以下說明："
+        self.assertGreater(len(prefix), 40)
+
+        # Case 1: First attempt with same 40-char prefix as an existing post within 5 min -> MUST publish (not skipped!)
+        pid_distinct = self._insert_post("同前綴不同文", prefix + " 第二場：週六上午十點", "2026-12-08T19:00:00+08:00", [("events", "fb")])
         client = FakeMetaClient()
         client.recent_fb = [
-            {"id": "fb_existing_99", "message": "這是測試文案前綴用來檢查五分鐘內是否已發過", "created_time": "2026-12-08T19:00:30+08:00"}
+            {"id": "fb_first_post", "message": prefix + " 第一場：週五晚上七點", "created_time": "2026-12-08T19:01:00+08:00"}
         ]
-        res = sd.run_dispatch(self.db_path, CHANNELS, client, now, unpublished_test_mode=True)
-        self.assertEqual(res["results"][0]["remote_post_id"], "fb_existing_99")
-        self.assertFalse(any(c[0] == "publish_fb" for c in client.calls), "Duplicate detected -> must NOT call publish_fb")
+        res1 = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertEqual(res1["results"][0]["status"], "published")
+        self.assertNotEqual(res1["results"][0]["remote_post_id"], "fb_first_post")
+        self.assertFalse(any(c[0] == "get_recent_fb_posts" for c in client.calls), "First attempt should not run dedup query")
+
+        # Case 2: Retry with SAME 40-char prefix but DIFFERENT tail -> MUST publish (full normalized text differs)
+        pid_retry_diff = self._insert_post(
+            "重試同前綴異尾",
+            prefix + " 第三場：主日下午三點",
+            "2026-12-08T19:00:00+08:00",
+            [("events", "fb")],
+            attempt_count=1,
+            last_attempt_at="2026-12-08T19:01:00+08:00",
+        )
+        client.calls.clear()
+        res2 = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertEqual(res2["results"][0]["post_id"], pid_retry_diff)
+        self.assertEqual(res2["results"][0]["status"], "published")
+        self.assertTrue(any(c[0] == "publish_fb" for c in client.calls), "Different full text must NOT be treated as duplicate")
+
+        # Case 3: Retry with EXACT same full text within 5 minutes -> MUST skip publish and record existing id
+        pid_retry_dup = self._insert_post(
+            "重試真重複",
+            prefix + " 第一場：週五晚上七點",
+            "2026-12-08T19:00:00+08:00",
+            [("events", "fb")],
+            attempt_count=1,
+            last_attempt_at="2026-12-08T19:01:00+08:00",
+        )
+        client.calls.clear()
+        res3 = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertEqual(res3["results"][0]["post_id"], pid_retry_dup)
+        self.assertEqual(res3["results"][0]["remote_post_id"], "fb_first_post")
+        self.assertFalse(any(c[0] == "publish_fb" for c in client.calls), "Exact duplicate within 5 min on retry must skip publish")
+
+        # Case 4: Negative control — Retry with EXACT same full text OLDER than 5 minutes (6 min ago) -> MUST publish!
+        pid_old_same = self._insert_post(
+            "超過五分鐘重發",
+            prefix + " 舊文案完全相同",
+            "2026-12-08T19:00:00+08:00",
+            [("events", "fb")],
+            attempt_count=1,
+            last_attempt_at="2026-12-08T19:01:00+08:00",
+        )
+        client.calls.clear()
+        client.recent_fb = [
+            {"id": "fb_old_6min", "message": prefix + " 舊文案完全相同", "created_time": "2026-12-08T18:55:59+08:00"}
+        ]
+        res4 = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertEqual(res4["results"][0]["post_id"], pid_old_same)
+        self.assertNotEqual(res4["results"][0]["remote_post_id"], "fb_old_6min")
+        self.assertTrue(any(c[0] == "publish_fb" for c in client.calls), "Posts older than 5 min must NOT block publishing")
+
+    def test_fatal_auth_190_aborts_tick_releases_remaining_and_alerts(self):
+        """Item 2: 190 / 10 / 102 / 200-299 must abort tick immediately, not consume attempts, and alert."""
+        now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
+        p1 = self._insert_post("第一篇", "內文1", "2026-12-08T19:00:00+08:00", [("events", "fb")])
+        p2 = self._insert_post("第二篇", "內文2", "2026-12-08T19:00:10+08:00", [("events", "fb")])
+        p3 = self._insert_post("第三篇", "內文3", "2026-12-08T19:00:20+08:00", [("events", "fb")])
+
+        client = FakeMetaClient()
+        client.fail_fb_queue = [sd.MetaGraphError("190", "Error validating access token EAAGSECRET123456789012345")]
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            res = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+
+        self.assertTrue(res["fatal_error"])
+        self.assertEqual(len([c for c in client.calls if c[0] == "publish_fb"]), 1, "Must stop immediately after first 190")
+        self.assertIn("ALERT:", err_buf.getvalue())
+        self.assertNotIn("EAAGSECRET123456", err_buf.getvalue())
+
+        conn = sd.open_db(self.db_path)
+        try:
+            for pid in (p1, p2, p3):
+                trow = conn.execute("SELECT target_status, attempt_count FROM social_post_targets WHERE post_id = ?", (pid,)).fetchone()
+                prow = conn.execute("SELECT status FROM social_posts WHERE id = ?", (pid,)).fetchone()
+                self.assertEqual(trow["target_status"], "pending", f"post {pid} must return to pending")
+                self.assertEqual(trow["attempt_count"], 0, f"post {pid} must NOT consume an attempt")
+                self.assertEqual(prow["status"], "scheduled")
+        finally:
+            conn.close()
+
+        # Verify helper covers 10, 102, and 200-299
+        for code in ("190", "10", "102", "200", "250"):
+            self.assertTrue(sd.is_fatal_auth_error(code))
+        self.assertFalse(sd.is_fatal_auth_error("500"))
+
+    def test_rate_limit_does_not_consume_attempt_and_respects_backoff(self):
+        """Item 2: 4 / 17 / 32 / 613 must NOT consume attempt_count and must back off."""
+        now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
+        pid = self._insert_post("限流測試", "文案", "2026-12-08T19:00:00+08:00", [("events", "fb")])
+
+        client = FakeMetaClient()
+        client.fail_next_fb = sd.MetaGraphError("32", "Page request limit reached")
+        res1 = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertTrue(res1["results"][0].get("rate_limited"))
+
+        conn = sd.open_db(self.db_path)
+        try:
+            trow = conn.execute("SELECT target_status, attempt_count, error_code FROM social_post_targets WHERE post_id = ?", (pid,)).fetchone()
+            self.assertEqual(trow["target_status"], "pending")
+            self.assertEqual(trow["attempt_count"], 0, "Rate limit must not consume retry attempt")
+            self.assertEqual(trow["error_code"], "32")
+        finally:
+            conn.close()
+
+        # 1 minute later (within 5-min backoff) -> skipped, 0 API calls
+        client.calls.clear()
+        res_early = sd.run_dispatch(self.db_path, CHANNELS, client, now + datetime.timedelta(minutes=1))
+        self.assertEqual(res_early["claimed_count"], 0)
+        self.assertEqual(len(client.calls), 0)
+
+        # 6 minutes later (past 5-min backoff) -> publishes normally
+        res_after = sd.run_dispatch(self.db_path, CHANNELS, client, now + datetime.timedelta(minutes=6))
+        self.assertEqual(res_after["claimed_count"], 1)
+        self.assertEqual(res_after["results"][0]["status"], "published")
+
+    def test_non_meta_exception_marks_internal_failed_and_does_not_strand_batch(self):
+        """Item 3: Unexpected ValueError marks only that target failed (INTERNAL), rest of batch proceeds."""
+        now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
+        p1 = self._insert_post(
+            "會炸例外", "內文1", "2026-12-08T19:00:00+08:00", [("events", "fb")],
+            attempt_count=1, last_attempt_at="2026-12-08T19:00:00+08:00",
+        )
+        p2 = self._insert_post("正常續發", "內文2", "2026-12-08T19:00:10+08:00", [("events", "fb")])
+
+        client = FakeMetaClient()
+        client.raise_on_recent_fb = ValueError("unexpected parser crash")
+        res = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        self.assertEqual(len(res["results"]), 2)
+        self.assertEqual(res["results"][0]["status"], "failed")
+        self.assertEqual(res["results"][0]["error_code"], "INTERNAL")
+        self.assertEqual(res["results"][1]["status"], "published")
+
+        conn = sd.open_db(self.db_path)
+        try:
+            r1 = conn.execute("SELECT target_status, error_code FROM social_post_targets WHERE post_id = ?", (p1,)).fetchone()
+            r2 = conn.execute("SELECT target_status FROM social_post_targets WHERE post_id = ?", (p2,)).fetchone()
+            self.assertEqual(r1["target_status"], "failed")
+            self.assertEqual(r1["error_code"], "INTERNAL")
+            self.assertEqual(r2["target_status"], "published")
+        finally:
+            conn.close()
+
+    def test_stale_dispatching_watchdog_alerts_without_republishing(self):
+        """Item 3: Target stuck in dispatching > 15 min emits alert without auto-republishing."""
+        now = datetime.datetime(2026, 12, 8, 19, 30, 0, tzinfo=TW)
+        pid = self._insert_post(
+            "卡住目標", "內文", "2026-12-08T19:00:00+08:00", [("events", "fb")],
+            status="publishing", target_status="dispatching",
+            attempt_count=1, last_attempt_at="2026-12-08T19:10:00+08:00",
+        )
+        client = FakeMetaClient()
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            res = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+
+        self.assertEqual(len(res["stale_dispatching"]), 1)
+        self.assertEqual(res["stale_dispatching"][0]["post_id"], pid)
+        self.assertIn("ALERT:", err_buf.getvalue())
+        self.assertEqual(len(client.calls), 0, "Stale dispatching must NEVER be auto-republished")
+
+        conn = sd.open_db(self.db_path)
+        try:
+            trow = conn.execute("SELECT target_status FROM social_post_targets WHERE post_id = ?", (pid,)).fetchone()
+            self.assertEqual(trow["target_status"], "dispatching")
+        finally:
+            conn.close()
+
+    def test_token_file_permission_validation(self):
+        """Item 5: Reject group/world-readable token files or wrong owner uid on POSIX."""
+        tok_path = pathlib.Path(self._tmp.name) / "meta_token"
+        tok_path.write_text("EAAGTEST1234567890", encoding="utf-8")
+
+        fake_open = types.SimpleNamespace(st_mode=0o100644, st_uid=1000)
+        err_open = sd.validate_token_file_permissions(tok_path, stat_result=fake_open, current_uid=1000, force_posix_check=True)
+        self.assertIsNotNone(err_open)
+        self.assertIn("600", err_open)
+
+        fake_wrong_uid = types.SimpleNamespace(st_mode=0o100600, st_uid=0)
+        err_uid = sd.validate_token_file_permissions(tok_path, stat_result=fake_wrong_uid, current_uid=1000, force_posix_check=True)
+        self.assertIsNotNone(err_uid)
+        self.assertIn("owner", err_uid)
+
+        fake_ok = types.SimpleNamespace(st_mode=0o100600, st_uid=1000)
+        self.assertIsNone(sd.validate_token_file_permissions(tok_path, stat_result=fake_ok, current_uid=1000, force_posix_check=True))
+
+        self.assertIsNotNone(sd.validate_token_file_permissions(pathlib.Path(self._tmp.name) / "missing_token"))
+
+    def test_ig_container_polling_and_in_progress_not_consuming_attempt_and_published_media_id(self):
+        """Item 6: Poll until FINISHED; IN_PROGRESS/9007 does not consume attempt; PUBLISHED resolves real media_id."""
+        now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
+        slept = []
+
+        # 6a-1: Newly created container returns IN_PROGRESS once, then FINISHED -> succeeds in same tick
+        pid1 = self._insert_post(
+            "IG輪詢成功", "文案1", "2026-12-08T19:00:00+08:00", [("main", "ig")],
+            image_url="https://media.example.org/social/a.jpg",
+        )
+        client1 = FakeMetaClient()
+        client1.container_status_seq["cnt_101"] = ["IN_PROGRESS", "FINISHED"]
+        res1 = sd.run_dispatch(self.db_path, CHANNELS, client1, now, ig_poll_max_wait_s=10, ig_poll_interval_s=2, sleep_fn=slept.append)
+        self.assertEqual(res1["results"][0]["status"], "published")
+        self.assertEqual(slept, [2])
+
+        # 6a-2: Still IN_PROGRESS after polling timeout -> returns to pending WITHOUT consuming attempt
+        pid2 = self._insert_post(
+            "IG處理中不扣次數", "文案2", "2026-12-08T19:00:00+08:00", [("main", "ig")],
+            image_url="https://media.example.org/social/b.jpg",
+        )
+        client2 = FakeMetaClient()
+        client2.container_statuses["cnt_101"] = "IN_PROGRESS"
+        res2 = sd.run_dispatch(self.db_path, CHANNELS, client2, now, ig_poll_max_wait_s=4, ig_poll_interval_s=2, sleep_fn=lambda _: None)
+        self.assertEqual(res2["results"][0]["status"], "pending")
+        self.assertTrue(res2["results"][0].get("ig_not_ready"))
+        conn = sd.open_db(self.db_path)
+        try:
+            row = conn.execute("SELECT target_status, attempt_count, remote_container_id FROM social_post_targets WHERE post_id = ?", (pid2,)).fetchone()
+            self.assertEqual(row["target_status"], "pending")
+            self.assertEqual(row["attempt_count"], 0, "IN_PROGRESS must not consume retry attempts")
+            self.assertEqual(row["remote_container_id"], "cnt_101")
+        finally:
+            conn.close()
+
+        # Next tick: container is FINISHED -> publishes using existing cnt_101 (no new create_ig_container)
+        client2.calls.clear()
+        client2.container_statuses["cnt_101"] = "FINISHED"
+        res2b = sd.run_dispatch(self.db_path, CHANNELS, client2, now + datetime.timedelta(minutes=1), sleep_fn=lambda _: None)
+        self.assertEqual(res2b["results"][0]["status"], "published")
+        self.assertFalse(any(c[0] == "create_ig_container" for c in client2.calls))
+
+        # 6b: Existing container status is PUBLISHED -> resolve real media_id from recent media (NOT cnt_old!)
+        pid3 = self._insert_post(
+            "IG已發布對回ID", "專屬IG文案內容", "2026-12-08T19:00:00+08:00", [("main", "ig")],
+            image_url="https://media.example.org/social/c.jpg",
+            remote_container_id="cnt_old_999",
+        )
+        client3 = FakeMetaClient()
+        client3.container_statuses["cnt_old_999"] = "PUBLISHED"
+        client3.recent_ig = [
+            {"id": "17890000123456789", "caption": "專屬IG文案內容", "timestamp": "2026-12-08T18:50:00+08:00"}
+        ]
+        res3 = sd.run_dispatch(self.db_path, CHANNELS, client3, now, sleep_fn=lambda _: None)
+        self.assertEqual(res3["results"][0]["status"], "published")
+        self.assertEqual(res3["results"][0]["remote_post_id"], "17890000123456789")
+        self.assertNotEqual(res3["results"][0]["remote_post_id"], "cnt_old_999")
+
+        # 6b fallback: If recent media does not match caption, remote_post_id must be "" (never container_id!)
+        pid4 = self._insert_post(
+            "IG已發布未對回", "找不到對應的文案", "2026-12-08T19:00:00+08:00", [("main", "ig")],
+            image_url="https://media.example.org/social/d.jpg",
+            remote_container_id="cnt_old_888",
+        )
+        client4 = FakeMetaClient()
+        client4.container_statuses["cnt_old_888"] = "PUBLISHED"
+        client4.recent_ig = []
+        res4 = sd.run_dispatch(self.db_path, CHANNELS, client4, now, sleep_fn=lambda _: None)
+        self.assertEqual(res4["results"][0]["status"], "published")
+        self.assertEqual(res4["results"][0]["remote_post_id"], "")
 
     def test_ig_container_reuse_and_retry_cap_and_token_masking(self):
-        pid = self._insert_scheduled(
+        pid = self._insert_post(
             "FB與IG同步",
             "主文案內容",
             "2026-12-08T19:00:00+08:00",
@@ -188,9 +579,8 @@ class TestSocialDispatch(unittest.TestCase):
         )
         now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
         client = FakeMetaClient()
-        # Tick 1: FB succeeds, IG publish times out after container creation with a leaked token in error text
         client.fail_next_ig_publish = sd.MetaGraphError("500", "Timeout calling graph with access_token=EAAGLEAKEDSECRETTOKEN123456789012")
-        res1 = sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        res1 = sd.run_dispatch(self.db_path, CHANNELS, client, now, sleep_fn=lambda _: None)
         self.assertEqual(len(res1["results"]), 2)
 
         conn = sd.open_db(self.db_path)
@@ -206,10 +596,9 @@ class TestSocialDispatch(unittest.TestCase):
         finally:
             conn.close()
 
-        # Tick 2: IG retries by inspecting existing container status (FINISHED) -> publishes WITHOUT creating new container!
         client.calls.clear()
         client.container_statuses[saved_container] = "FINISHED"
-        res2 = sd.run_dispatch(self.db_path, CHANNELS, client, now + datetime.timedelta(minutes=1))
+        res2 = sd.run_dispatch(self.db_path, CHANNELS, client, now + datetime.timedelta(minutes=1), sleep_fn=lambda _: None)
         self.assertEqual(len(res2["results"]), 1)
         self.assertEqual(res2["results"][0]["status"], "published")
         self.assertFalse(any(c[0] == "create_ig_container" for c in client.calls), "Must reuse existing FINISHED container instead of recreating")
@@ -223,7 +612,7 @@ class TestSocialDispatch(unittest.TestCase):
             conn.close()
 
     def test_exhausted_retry_marks_partial_failed(self):
-        pid = self._insert_scheduled(
+        pid = self._insert_post(
             "部分失敗測試",
             "文案",
             "2026-12-08T19:00:00+08:00",
@@ -232,12 +621,11 @@ class TestSocialDispatch(unittest.TestCase):
         )
         now = datetime.datetime(2026, 12, 8, 19, 1, 0, tzinfo=TW)
         client = FakeMetaClient()
-        client.fail_next_ig_publish = sd.MetaGraphError("190", "Invalid OAuth token EAAGSECRET9999999999999999")
-        sd.run_dispatch(self.db_path, CHANNELS, client, now)
+        client.fail_next_ig_publish = sd.MetaGraphError("500", "Transient Graph error EAAGSECRET9999999999999999")
+        sd.run_dispatch(self.db_path, CHANNELS, client, now, sleep_fn=lambda _: None)
 
-        # Second attempt also fails -> hits MAX_ATTEMPTS=2 -> target=failed, post=partial_failed
-        client.fail_next_ig_publish = sd.MetaGraphError("190", "Invalid OAuth token again")
-        sd.run_dispatch(self.db_path, CHANNELS, client, now + datetime.timedelta(minutes=1))
+        client.fail_next_ig_publish = sd.MetaGraphError("500", "Transient Graph error again")
+        sd.run_dispatch(self.db_path, CHANNELS, client, now + datetime.timedelta(minutes=1), sleep_fn=lambda _: None)
 
         conn = sd.open_db(self.db_path)
         try:
@@ -246,6 +634,65 @@ class TestSocialDispatch(unittest.TestCase):
             audits = conn.execute("SELECT note FROM social_audit_logs WHERE post_id = ?", (pid,)).fetchall()
             for a in audits:
                 self.assertNotIn("EAAGSECRET", a["note"], "Audit log must never store unmasked token")
+        finally:
+            conn.close()
+
+    def test_backup_sqlite_captures_uncheckpointed_wal_and_avoids_same_second_overwrite(self):
+        """Item 7 + Item 8: backup_sqlite.sh must capture uncheckpointed WAL rows & keep same-second runs distinct."""
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = pathlib.Path(r"C:\Program Files\Git\bin\bash.exe")
+            if git_bash.is_file():
+                bash = str(git_bash)
+        if not bash:
+            self.skipTest("bash not available")
+
+        state_dir = pathlib.Path(self._tmp.name) / "state_wal"
+        backup_dir = pathlib.Path(self._tmp.name) / "backups_wal"
+        state_dir.mkdir()
+        db = state_dir / "social.sqlite"
+
+        # Hold an open WAL writer with autocheckpoint disabled so rows remain uncheckpointed in -wal
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA wal_autocheckpoint = 0;")
+            for i in range(120):
+                conn.execute(
+                    """
+                    INSERT INTO social_posts (
+                        title, body, status, scheduled_at, created_by, updated_by, created_at, updated_at
+                    ) VALUES (?, ?, 'draft', '2026-12-08T19:00:00+08:00', 'u@e.org', 'u@e.org',
+                              '2026-12-08T10:00:00+08:00', '2026-12-08T10:00:00+08:00')
+                    """,
+                    (f"WAL筆{i}", f"未checkpoint內容{i}"),
+                )
+            conn.commit()
+            wal_file = state_dir / "social.sqlite-wal"
+            self.assertTrue(wal_file.is_file() and wal_file.stat().st_size > 0, "Expected non-empty uncheckpointed WAL file")
+
+            env = os.environ.copy()
+            env["SOCIAL_STATE_DIR"] = str(state_dir)
+            env["SOCIAL_BACKUP_DIR"] = str(backup_dir)
+            env["SOCIAL_BACKUP_RETENTION"] = "5"
+
+            r1 = subprocess.run([bash, str(ROOT / "tools" / "backup_sqlite.sh")], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, f"backup_sqlite.sh failed: {r1.stderr}\n{r1.stdout}")
+            r2 = subprocess.run([bash, str(ROOT / "tools" / "backup_sqlite.sh")], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, f"second backup_sqlite.sh failed: {r2.stderr}\n{r2.stdout}")
+
+            backups = sorted(backup_dir.glob("social-*.sqlite"))
+            self.assertEqual(len(backups), 2, f"Expected 2 distinct backups without same-second overwrite, got {backups}")
+            self.assertEqual(list(backup_dir.glob("*.tmp")), [], "No leftover .tmp files allowed")
+
+            bconn = sqlite3.connect(str(backups[-1]))
+            try:
+                self.assertEqual(bconn.execute("PRAGMA integrity_check;").fetchone()[0], "ok")
+                cnt = bconn.execute("SELECT COUNT(*) FROM social_posts").fetchone()[0]
+                self.assertEqual(cnt, 120, "All 120 uncheckpointed WAL rows must be present in hot backup")
+            finally:
+                bconn.close()
         finally:
             conn.close()
 
