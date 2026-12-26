@@ -421,6 +421,15 @@ function social_load_config(?string $repoRoot = null): array
     $versionFile = $root . DIRECTORY_SEPARATOR . 'VERSION';
     $version = is_file($versionFile) ? trim((string) file_get_contents($versionFile)) : '0.0.0';
 
+    $rawSnapshotPath = trim(social_env('SOCIAL_WARROOM_SNAPSHOT_PATH', '', $dotenv));
+    if ($rawSnapshotPath === '') {
+        $warroomSnapshotPath = $root . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'warroom_snapshot.json';
+    } elseif (preg_match('#^(?:/|\\\\|[A-Za-z]:[/\\\\])#', $rawSnapshotPath) === 1) {
+        $warroomSnapshotPath = $rawSnapshotPath;
+    } else {
+        $warroomSnapshotPath = $root . DIRECTORY_SEPARATOR . ltrim($rawSnapshotPath, "/\\");
+    }
+
     return [
         'repo_root' => $root,
         'version' => $version,
@@ -430,6 +439,11 @@ function social_load_config(?string $repoRoot = null): array
         'state_dir' => $stateDir,
         'db_path' => rtrim($stateDir, "/\\") . DIRECTORY_SEPARATOR . 'social.sqlite',
         'backup_dir' => $backupDir,
+        'warroom' => [
+            'snapshot_path' => $warroomSnapshotPath,
+            'stale_max_age_seconds' => 86400,
+            'max_future_skew_seconds' => 300,
+        ],
         'using_examples' => $usingExamples,
         'site' => $site,
         'channels' => $channels['channels'],

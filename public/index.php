@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /**
- * Main web entrypoint for Social Scheduler (W2 + W3: Editor, Calendar, Approval & Immutable Audit).
+ * Main web entrypoint for Social Scheduler (Warroom Overview + Editor, Calendar, Approval & Immutable Audit).
  *
  * All branding, theme colors, channels, roles, and quick publish times are injected
  * exclusively from external configuration files (`SOCIAL_CONFIG_DIR`).
@@ -12,15 +12,23 @@ require_once dirname(__DIR__) . '/lib/config.php';
 require_once dirname(__DIR__) . '/lib/html.php';
 require_once dirname(__DIR__) . '/lib/auth.php';
 require_once dirname(__DIR__) . '/lib/store.php';
+require_once dirname(__DIR__) . '/lib/warroom.php';
 
 /**
  * @param array<string, mixed> $config
  * @param array<string, mixed> $user
  * @param list<array<string, mixed>> $posts
  * @param list<array<string, mixed>> $auditLogs
+ * @param array<string, mixed>|null $warroom
  */
-function social_render_main_page(array $config, array $user, array $posts, array $auditLogs, string $csrfToken): string
-{
+function social_render_main_page(
+    array $config,
+    array $user,
+    array $posts,
+    array $auditLogs,
+    string $csrfToken,
+    ?array $warroom = null
+): string {
     $site = $config['site'];
     $channels = $config['channels'];
     $roles = $config['roles'];
@@ -28,6 +36,9 @@ function social_render_main_page(array $config, array $user, array $posts, array
     $now = new DateTimeImmutable('now', $tz);
     $defaultDate = $now->modify('+1 day')->format('Y-m-d');
     $defaultTime = $site['quick_publish_times'][2] ?? $site['quick_publish_times'][0] ?? '19:00';
+
+    $warroomData = $warroom ?? social_warroom_load_from_posts($config, $posts, $now);
+    $warroomCount = count(is_array($warroomData['channels'] ?? null) ? $warroomData['channels'] : []);
 
     $shortName = (string) ($site['org_short_name'] ?: $site['org_name']);
     $brandMarkText = mb_strtoupper(mb_substr($shortName, 0, 2, 'UTF-8'), 'UTF-8');
@@ -66,6 +77,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
         'editorDisplayName' => $roles['editor_display_name'],
         'posts' => $posts,
         'auditLogs' => $auditLogs,
+        'warroom' => $warroomData,
     ];
 
     $bootstrapJson = json_encode(
@@ -133,7 +145,10 @@ function social_render_main_page(array $config, array $user, array $posts, array
     </div>
 
     <nav class="tabs" role="tablist" aria-label="功能分頁">
-      <button type="button" class="tab-btn" role="tab" id="tab-compose" aria-selected="true" aria-controls="view-compose" tabindex="0">貼文編輯</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-warroom" aria-selected="true" aria-controls="view-warroom" tabindex="0">
+        社群總覽 <span class="tab-count" id="cnt-warroom"><?= $warroomCount ?></span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-compose" aria-selected="false" aria-controls="view-compose" tabindex="-1">貼文編輯</button>
       <button type="button" class="tab-btn" role="tab" id="tab-calendar" aria-selected="false" aria-controls="view-calendar" tabindex="-1">
         發文日曆 <span class="tab-count" id="cnt-cal"><?= count($posts) ?></span>
       </button>
@@ -147,7 +162,11 @@ function social_render_main_page(array $config, array $user, array $posts, array
 <main class="wrap" id="main">
   <div id="feedback-box" class="alert hidden" role="status" aria-live="polite"></div>
 
-  <section id="view-compose" role="tabpanel" aria-labelledby="tab-compose">
+  <section id="view-warroom" class="panel" role="tabpanel" aria-labelledby="tab-warroom">
+    <div id="warroom-root"><?= social_render_warroom_body($warroomData) ?></div>
+  </section>
+
+  <section id="view-compose" class="hidden" role="tabpanel" aria-labelledby="tab-compose">
     <div class="compose-grid">
       <form id="post-form" class="panel" novalidate>
         <div class="form-hd">
@@ -167,7 +186,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
 
         <?php if (empty($user['can_write'])): ?>
         <div class="alert alert-info">
-          目前為唯讀成員身分，僅可檢視發文日曆、待核可與稽核紀錄，無法新增、編輯或核可貼文。
+          目前為唯讀成員身分，僅可檢視社群總覽、發文日曆、待核可與稽核紀錄，無法新增、編輯或核可貼文。
         </div>
         <?php endif; ?>
 
@@ -438,13 +457,14 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
         $pdo = social_open_db($config);
         $posts = social_list_posts($pdo);
         $auditLogs = social_list_audit_logs($pdo);
+        $warroom = social_warroom_load($config, $pdo);
         $csrf = social_csrf_token();
 
         header('Content-Type: text/html; charset=utf-8');
         header('X-Content-Type-Options: nosniff');
         header('X-Frame-Options: DENY');
         header('Referrer-Policy: same-origin');
-        echo social_render_main_page($config, $user, $posts, $auditLogs, $csrf);
+        echo social_render_main_page($config, $user, $posts, $auditLogs, $csrf, $warroom);
     } catch (SocialAuthException) {
         social_render_error_page('存取受限（403）', '請透過組織 SSO 登入後再存取本平台（服務權杖與未登入請求無權存取）。', 403);
     } catch (Throwable $e) {

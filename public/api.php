@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /**
- * Same-origin JSON API for Social Scheduler (W2 + W3).
+ * Same-origin JSON API for Social Scheduler (W2 + W3 + Warroom Overview).
  *
  * Enforces SSO Email header identity, RBAC (service_token & viewer denied writes/approvals),
  * Same-Origin Origin/Referer check, and CSRF token verification on all POST endpoints.
@@ -14,6 +14,7 @@ require_once dirname(__DIR__) . '/lib/auth.php';
 require_once dirname(__DIR__) . '/lib/media.php';
 require_once dirname(__DIR__) . '/lib/store.php';
 require_once dirname(__DIR__) . '/lib/notifier.php';
+require_once dirname(__DIR__) . '/lib/warroom.php';
 
 /**
  * @param array<string, mixed> $config
@@ -68,6 +69,14 @@ function social_handle_api_request(
                         ],
                         'posts' => social_list_posts($pdo),
                         'audit_logs' => social_list_audit_logs($pdo),
+                        'warroom' => social_warroom_load($config, $pdo),
+                    ],
+                ],
+                'warroom' => [
+                    'status' => 200,
+                    'body' => [
+                        'ok' => true,
+                        'warroom' => social_warroom_load($config, $pdo),
                     ],
                 ],
                 'posts' => [
