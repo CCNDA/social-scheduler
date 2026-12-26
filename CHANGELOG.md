@@ -5,6 +5,13 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.4.2] - 2026-12-26 —— UX #2：已核可排程行內調整時間、失敗原因明細與檢視編輯入口
+
+- 擴充 `public/assets/approval.js` 純前端輔助函式：`TARGET_STATUS_LABELS`、`formatTargetStatus`、`extractFailedTargets`、`splitScheduledDateTime`、`buildRescheduleValue`、`rescheduleModeForUser`，並補齊 `tests/test_approval_queue.js` 單元測試與陰性對照（含非法日期／閏年／RBAC 降級草稿規則）。
+- 「已核可排程」卡片新增行內收合式「調整時間」面板，直呼 `api.php?action=reschedule_post`（附 `expected_updated_at` 樂觀鎖）；依登入角色與核可類型顯示對應提示（主管或例行自核直接更新不退草稿；編輯改動主管核可貼文則提示將退回草稿重審）。
+- 「部分失敗／發布失敗」卡片新增淡紅「發布失敗明細」區塊，純 `textContent` 逐筆列出失敗目標中文狀態、錯誤代碼、嘗試次數與失敗原因，方便判斷後再按「僅重試失敗目標」。
+- 佇列卡片目標括號狀態全面改為中文顯示（待發布／發布中／已發布／發布失敗／已取消），並為每張卡片補上「載入編輯」（鎖定或唯讀身分顯示「檢視內容」）次要入口。
+
 ## [0.4.1] - 2026-12-26 —— UX #1：待核可佇列分區置頂與通知連結自動定位高亮
 
 - 新增純前端輔助模組 `public/assets/approval.js`（`partitionApprovalQueue`、`parseApprovalDeepLink`、`findPostGroup`、`defaultScheduledOpen`、`visibleSectionsForFilter`）並於 `public/index.php` 載入，搭配 Node 單元測試 `tests/test_approval_queue.js`（含無效 `post_id`、排序、收合與篩選陰性對照）。

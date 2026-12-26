@@ -68,4 +68,74 @@ assert.deepStrictEqual(appr.visibleSectionsForFilter('failed'), ['failed']);
 assert.deepStrictEqual(appr.visibleSectionsForFilter('scheduled'), ['scheduled']);
 assert.deepStrictEqual(appr.visibleSectionsForFilter('unknown'), ['pending', 'failed', 'scheduled'], 'invalid filter falls back to all');
 
+// 6. UX #2: formatTargetStatus (Chinese mapping + negative controls)
+assert.strictEqual(appr.formatTargetStatus('pending'), '待發布');
+assert.strictEqual(appr.formatTargetStatus('dispatching'), '發布中');
+assert.strictEqual(appr.formatTargetStatus('published'), '已發布');
+assert.strictEqual(appr.formatTargetStatus('failed'), '發布失敗');
+assert.strictEqual(appr.formatTargetStatus('cancelled'), '已取消');
+assert.strictEqual(appr.formatTargetStatus('custom_status'), 'custom_status', 'unknown status preserved as-is');
+assert.strictEqual(appr.formatTargetStatus(''), '未知狀態', 'empty status falls back cleanly');
+assert.strictEqual(appr.formatTargetStatus(null), '未知狀態', 'null status falls back cleanly');
+
+// 7. UX #2: extractFailedTargets (extracts only failed targets with normalized error metadata)
+var partialPost = {
+  id: 6,
+  status: 'partial_failed',
+  targets: [
+    { channel_key: 'main', platform: 'fb', target_status: 'published', error_code: '', error_message: '', attempt_count: 1 },
+    { channel_key: 'main', platform: 'ig', target_status: 'failed', error_code: ' 190 ', error_message: '  Access token expired <script>  ', attempt_count: '2', last_attempt_at: '2026-12-26T21:00:00+08:00' },
+    { channel_key: 'youth', platform: 'fb', target_status: 'pending', error_code: '', error_message: '', attempt_count: 0 }
+  ]
+};
+var failedList = appr.extractFailedTargets(partialPost);
+assert.strictEqual(failedList.length, 1, 'only failed targets extracted');
+assert.deepStrictEqual(failedList[0], {
+  channel_key: 'main',
+  platform: 'ig',
+  target_status: 'failed',
+  status_label: '發布失敗',
+  error_code: '190',
+  error_message: 'Access token expired <script>',
+  attempt_count: 2,
+  last_attempt_at: '2026-12-26T21:00:00+08:00'
+});
+assert.deepStrictEqual(appr.extractFailedTargets({ id: 7, targets: [{ target_status: 'published' }] }), []);
+assert.deepStrictEqual(appr.extractFailedTargets(null), []);
+
+// 8. UX #2: splitScheduledDateTime & buildRescheduleValue (valid + calendar/negative controls)
+assert.deepStrictEqual(appr.splitScheduledDateTime('2026-12-28T19:30:00+08:00'), { date: '2026-12-28', time: '19:30' });
+assert.deepStrictEqual(appr.splitScheduledDateTime('2026-12-28 08:05'), { date: '2026-12-28', time: '08:05' });
+assert.deepStrictEqual(appr.splitScheduledDateTime(''), { date: '', time: '' });
+assert.deepStrictEqual(appr.splitScheduledDateTime('not-a-date'), { date: '', time: '' });
+
+assert.strictEqual(appr.buildRescheduleValue('2026-12-29', '09:15'), '2026-12-29 09:15');
+assert.strictEqual(appr.buildRescheduleValue('2028-02-29', '23:59'), '2028-02-29 23:59', 'leap day accepted');
+assert.strictEqual(appr.buildRescheduleValue('2026-02-29', '10:00'), null, 'non-leap Feb 29 rejected');
+assert.strictEqual(appr.buildRescheduleValue('2026-02-30', '10:00'), null, 'impossible Feb 30 rejected');
+assert.strictEqual(appr.buildRescheduleValue('2026-13-01', '10:00'), null, 'month 13 rejected');
+assert.strictEqual(appr.buildRescheduleValue('2026-12-29', '24:00'), null, 'hour 24 rejected');
+assert.strictEqual(appr.buildRescheduleValue('2026-12-29', '19:60'), null, 'minute 60 rejected');
+assert.strictEqual(appr.buildRescheduleValue('', '19:00'), null, 'missing date rejected');
+assert.strictEqual(appr.buildRescheduleValue('2026-12-29', ''), null, 'missing time rejected');
+assert.strictEqual(appr.buildRescheduleValue('2026-12-29<script>', '19:00'), null, 'XSS string rejected');
+
+// 9. UX #2: rescheduleModeForUser (RBAC & approval_type semantics aligned with backend social_reschedule_post)
+var approverUser = { email: 'boss@example.org', role: 'approver', can_write: true };
+var editorUser = { email: 'ed@example.org', role: 'editor', can_write: true };
+var viewerUser = { email: 'view@example.org', role: 'viewer', can_write: false };
+
+var selfRoutinePost = { status: 'scheduled', is_routine: 1, approval_type: 'self_routine', created_by: 'other@example.org' };
+var ownApproverPost = { status: 'scheduled', is_routine: 0, approval_type: 'approver', created_by: 'ed@example.org' };
+var otherApproverPost = { status: 'scheduled', is_routine: 0, approval_type: 'approver', created_by: 'other@example.org' };
+var pendingPost = { status: 'pending_approval', is_routine: 0, approval_type: '', created_by: 'ed@example.org' };
+
+assert.strictEqual(appr.rescheduleModeForUser(approverUser, selfRoutinePost), 'direct');
+assert.strictEqual(appr.rescheduleModeForUser(approverUser, otherApproverPost), 'direct');
+assert.strictEqual(appr.rescheduleModeForUser(editorUser, selfRoutinePost), 'direct', 'editor can directly reschedule routine self-approved post');
+assert.strictEqual(appr.rescheduleModeForUser(editorUser, ownApproverPost), 'downgrade', 'editor rescheduling own approver-approved post downgrades to draft');
+assert.strictEqual(appr.rescheduleModeForUser(editorUser, otherApproverPost), 'forbidden', 'editor cannot reschedule another user non-routine post');
+assert.strictEqual(appr.rescheduleModeForUser(viewerUser, selfRoutinePost), 'forbidden', 'viewer cannot reschedule');
+assert.strictEqual(appr.rescheduleModeForUser(approverUser, pendingPost), 'forbidden', 'non-scheduled post cannot use reschedule');
+
 console.log('test_approval_queue.js: all assertions passed');

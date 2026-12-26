@@ -4,6 +4,94 @@
 
   var VALID_TABS = { compose: true, calendar: true, approval: true };
   var VALID_FILTERS = { all: true, pending: true, failed: true, scheduled: true };
+  var TARGET_STATUS_LABELS = {
+    pending: '待發布',
+    dispatching: '發布中',
+    published: '已發布',
+    failed: '發布失敗',
+    cancelled: '已取消'
+  };
+
+  function formatTargetStatus(status) {
+    var key = String(status || '').trim();
+    if (!key) return '未知狀態';
+    return TARGET_STATUS_LABELS[key] || key;
+  }
+
+  /* Extract failed targets with safe normalized error metadata for queue failure boxes. */
+  function extractFailedTargets(post) {
+    var targets = (post && Array.isArray(post.targets)) ? post.targets : [];
+    var out = [];
+    targets.forEach(function (t) {
+      if (!t || typeof t !== 'object') return;
+      if (String(t.target_status || '') !== 'failed') return;
+      var attempts = Number(t.attempt_count);
+      out.push({
+        channel_key: String(t.channel_key || ''),
+        platform: String(t.platform || ''),
+        target_status: 'failed',
+        status_label: TARGET_STATUS_LABELS.failed,
+        error_code: String(t.error_code || '').trim(),
+        error_message: String(t.error_message || '').trim(),
+        attempt_count: (Number.isFinite(attempts) && attempts > 0) ? Math.floor(attempts) : 0,
+        last_attempt_at: String(t.last_attempt_at || '').trim()
+      });
+    });
+    return out;
+  }
+
+  /* Extract YYYY-MM-DD and HH:MM from stored scheduled_at ISO/SQL string. */
+  function splitScheduledDateTime(iso) {
+    var raw = String(iso || '').trim();
+    var m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/.exec(raw);
+    if (!m) return { date: '', time: '' };
+    return { date: m[1], time: m[2] };
+  }
+
+  /* Validate and build 'YYYY-MM-DD HH:MM' payload accepted by social_parse_scheduled_at(). */
+  function buildRescheduleValue(dateStr, timeStr) {
+    var d = String(dateStr || '').trim();
+    var t = String(timeStr || '').trim();
+    var dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d);
+    var tm = /^(\d{2}):(\d{2})$/.exec(t);
+    if (!dm || !tm) return null;
+    var year = Number(dm[1]);
+    var month = Number(dm[2]);
+    var day = Number(dm[3]);
+    var hour = Number(tm[1]);
+    var minute = Number(tm[2]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+    var dt = new Date(Date.UTC(year, month - 1, day));
+    if (
+      dt.getUTCFullYear() !== year ||
+      dt.getUTCMonth() + 1 !== month ||
+      dt.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return d + ' ' + t;
+  }
+
+  /* Determine whether the current user can reschedule a scheduled post:
+     - 'direct': updates scheduled_at directly without reverting to draft (approver, or editor on self_routine)
+     - 'downgrade': editor within own/routine scope on an approver-approved post (backend reverts to draft)
+     - 'forbidden': read-only viewer, non-scheduled post, or editor outside own/routine scope */
+  function rescheduleModeForUser(user, post) {
+    if (!user || !user.can_write || !post || String(post.status || '') !== 'scheduled') {
+      return 'forbidden';
+    }
+    if (user.role === 'approver') return 'direct';
+    if (user.role === 'editor') {
+      var actor = String(user.email || '').trim().toLowerCase();
+      var owner = String(post.created_by || '').trim().toLowerCase();
+      var isOwn = actor !== '' && owner !== '' && actor === owner;
+      var isRoutine = Number(post.is_routine) === 1;
+      if (!isOwn && !isRoutine) return 'forbidden';
+      return String(post.approval_type || '') === 'self_routine' ? 'direct' : 'downgrade';
+    }
+    return 'forbidden';
+  }
 
   function compareByScheduleAsc(a, b) {
     var sa = String((a && a.scheduled_at) || '');
@@ -104,6 +192,12 @@
   }
 
   var api = {
+    TARGET_STATUS_LABELS: TARGET_STATUS_LABELS,
+    formatTargetStatus: formatTargetStatus,
+    extractFailedTargets: extractFailedTargets,
+    splitScheduledDateTime: splitScheduledDateTime,
+    buildRescheduleValue: buildRescheduleValue,
+    rescheduleModeForUser: rescheduleModeForUser,
     partitionApprovalQueue: partitionApprovalQueue,
     parseApprovalDeepLink: parseApprovalDeepLink,
     findPostGroup: findPostGroup,
