@@ -381,8 +381,9 @@ function social_render_main_page(array $config, array $user, array $posts, array
 
   <section id="view-approval" class="panel hidden" role="tabpanel" aria-labelledby="tab-approval">
     <h2>待核可與排程管理</h2>
-    <p class="hint">非例行貼文由<?= h((string) $roles['approver_display_name']) ?>審核（核可或填原因退回草稿）；已核可貼文可調整時間或取消，失敗目標可單獨重試。</p>
-    <div id="approval-queue" class="post-list"></div>
+    <p class="hint">依緊急程度分區顯示（待核可置頂 → 失敗待處理 → 已核可排程）；從通知連結進入會自動定位並高亮對應貼文。</p>
+    <div id="approval-deeplink-notice" class="alert alert-info deeplink-notice hidden" role="status" aria-live="polite"></div>
+    <div id="approval-queue" class="approval-queue-wrap"></div>
 
     <hr class="section-sep">
 
@@ -416,6 +417,7 @@ function social_render_main_page(array $config, array $user, array $posts, array
 
 <script id="social-bootstrap" type="application/json"><?= $bootstrapJson ?></script>
 <script src="assets/calendar.js?v=<?= h((string) $config['version']) ?>" defer></script>
+<script src="assets/approval.js?v=<?= h((string) $config['version']) ?>" defer></script>
 <script src="assets/app.js?v=<?= h((string) $config['version']) ?>" defer></script>
 </body>
 </html>

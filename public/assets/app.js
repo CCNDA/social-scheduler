@@ -6,6 +6,7 @@
   if (!bootEl) return;
   var BOOT = JSON.parse(bootEl.textContent || '{}');
   var CAL = window.SocialCalendar || null;
+  var APPR = window.SocialApproval || null;
 
   var STATUS_LABELS = {
     draft: '草稿',
@@ -49,6 +50,9 @@
     filterChannel: 'all',
     auditType: 'all',
     auditCat: 'all',
+    queueFilter: 'all',
+    scheduledOpen: null,
+    highlightedPostId: null,
     editingPost: null,
     posts: Array.isArray(BOOT.posts) ? BOOT.posts : [],
     auditLogs: Array.isArray(BOOT.auditLogs) ? BOOT.auditLogs : []
@@ -473,13 +477,245 @@
     container.appendChild(grid);
   }
 
+  var QUEUE_SECTION_META = {
+    pending: {
+      title: '待核可',
+      subtitle: '非例行貼文等待' + (BOOT.approverDisplayName || '主管') + '核可或退回',
+      emptyText: '目前沒有待核可貼文。',
+      cls: 'is-pending'
+    },
+    failed: {
+      title: '失敗待處理',
+      subtitle: '發布異常或部分失敗，可檢視後僅重試失敗目標',
+      emptyText: '目前沒有失敗待處理的貼文。',
+      cls: 'is-failed'
+    },
+    scheduled: {
+      title: '已核可排程',
+      subtitle: '已核可等待排程時間自動發布，可取消排程',
+      emptyText: '目前沒有已核可排程貼文。',
+      cls: 'is-scheduled'
+    }
+  };
+
+  function getApprovalGroups() {
+    if (APPR) return APPR.partitionApprovalQueue(state.posts);
+    var pending = [], failed = [], scheduled = [];
+    (state.posts || []).forEach(function (p) {
+      if (p.status === 'pending_approval') pending.push(p);
+      else if (p.status === 'failed' || p.status === 'partial_failed') failed.push(p);
+      else if (p.status === 'scheduled') scheduled.push(p);
+    });
+    return { pending: pending, failed: failed, scheduled: scheduled, total: pending.length + failed.length + scheduled.length };
+  }
+
+  function clearDeepLinkNotice() {
+    var box = el('approval-deeplink-notice');
+    if (!box) return;
+    box.textContent = '';
+    box.classList.add('hidden');
+  }
+
+  function showDeepLinkNotice(text, postForInspect) {
+    var box = el('approval-deeplink-notice');
+    if (!box) return;
+    box.textContent = '';
+    var msg = document.createElement('span');
+    msg.className = 'deeplink-notice-text';
+    msg.textContent = text;
+    box.appendChild(msg);
+
+    var btns = document.createElement('div');
+    btns.className = 'deeplink-notice-actions';
+    if (postForInspect) {
+      var openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn btn-secondary btn-sm';
+      openBtn.textContent = '檢視貼文 #' + postForInspect.id;
+      openBtn.addEventListener('click', function () { loadPostIntoEditor(postForInspect); });
+      btns.appendChild(openBtn);
+    }
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn btn-secondary btn-sm';
+    closeBtn.textContent = '關閉提示';
+    closeBtn.addEventListener('click', function () {
+      state.highlightedPostId = null;
+      clearDeepLinkNotice();
+      renderApprovalQueue();
+    });
+    btns.appendChild(closeBtn);
+    box.appendChild(btns);
+    box.classList.remove('hidden');
+  }
+
+  function buildApprovalCard(p, isHighlighted) {
+    var card = document.createElement('article');
+    card.className = 'post-card' + (isHighlighted ? ' is-highlighted' : '');
+    card.setAttribute('data-post-id', String(p.id));
+    card.id = 'approval-post-' + p.id;
+    if (isHighlighted) card.setAttribute('tabindex', '-1');
+
+    var hd = document.createElement('div');
+    hd.className = 'post-card-hd';
+    var titleWrap = document.createElement('div');
+    titleWrap.className = 'post-card-title-wrap';
+    var title = document.createElement('span');
+    title.className = 'post-card-title';
+    title.textContent = '#' + p.id + ' ' + p.title;
+    titleWrap.appendChild(title);
+    if (isHighlighted) {
+      var tag = document.createElement('span');
+      tag.className = 'target-pill';
+      tag.textContent = '指定檢視';
+      titleWrap.appendChild(tag);
+    }
+    hd.appendChild(titleWrap);
+    hd.appendChild(createStatusBadge(p.status));
+    card.appendChild(hd);
+
+    var meta = document.createElement('div');
+    meta.className = 'post-card-meta';
+    var targetsText = (p.targets || []).map(function (t) { return formatTargetLabel(t.channel_key, t.platform) + '(' + t.target_status + ')'; }).join('、');
+    var typeText = p.is_routine
+      ? '類別：例行（' + (CATS_BY_KEY[p.routine_category] || p.routine_category || '未分類') + '）'
+      : '類別：非例行';
+    ['預定：' + formatScheduledShort(p.scheduled_at), typeText, '目標：' + targetsText, '建立：' + p.created_by].forEach(function (txt) {
+      var s = document.createElement('span'); s.textContent = txt; meta.appendChild(s);
+    });
+    card.appendChild(meta);
+
+    var bodyP = document.createElement('p');
+    bodyP.className = 'post-card-body';
+    bodyP.textContent = String(p.body || '');
+    card.appendChild(bodyP);
+
+    if (p.ig_body_override && String(p.ig_body_override).trim() !== '') {
+      var igBox = document.createElement('div');
+      igBox.className = 'approval-extra';
+      var igLbl = document.createElement('div');
+      igLbl.className = 'approval-extra-lbl';
+      igLbl.textContent = 'IG 專用文案';
+      var igText = document.createElement('p');
+      igText.className = 'post-card-body';
+      igText.textContent = String(p.ig_body_override);
+      igBox.appendChild(igLbl);
+      igBox.appendChild(igText);
+      card.appendChild(igBox);
+    }
+
+    if (p.link_url && String(p.link_url).trim() !== '') {
+      var linkVal = String(p.link_url).trim();
+      var linkBox = document.createElement('div');
+      linkBox.className = 'approval-link';
+      var linkLbl = document.createElement('span');
+      linkLbl.className = 'approval-extra-lbl';
+      linkLbl.textContent = '連結：';
+      linkBox.appendChild(linkLbl);
+      if (/^https:\/\//i.test(linkVal)) {
+        var a = document.createElement('a');
+        a.href = linkVal;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = linkVal;
+        linkBox.appendChild(a);
+      } else {
+        var plainLink = document.createElement('span');
+        plainLink.textContent = linkVal;
+        linkBox.appendChild(plainLink);
+      }
+      card.appendChild(linkBox);
+    }
+
+    if (p.image_public_url && String(p.image_public_url).trim() !== '') {
+      var imgWrap = document.createElement('div');
+      imgWrap.className = 'approval-media';
+      var img = document.createElement('img');
+      img.className = 'approval-thumb';
+      img.src = String(p.image_public_url).trim();
+      img.alt = '貼文 #' + p.id + ' 配圖預覽';
+      img.loading = 'lazy';
+      imgWrap.appendChild(img);
+      card.appendChild(imgWrap);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'btn-group';
+
+    if (p.status === 'pending_approval' && BOOT.user.can_approve_nonroutine) {
+      var btnApp = document.createElement('button');
+      btnApp.type = 'button';
+      btnApp.className = 'btn btn-primary btn-sm';
+      btnApp.textContent = '核可並排程';
+      btnApp.addEventListener('click', function () {
+        apiPost('approve_post', { id: p.id, expected_updated_at: p.updated_at }).then(function (r) {
+          if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '核可失敗'); refreshData(); return; }
+          showFeedback('ok', r.body.notice || '已核可並排程。');
+          refreshData();
+        });
+      });
+      actions.appendChild(btnApp);
+
+      var rejInput = document.createElement('input');
+      rejInput.type = 'text';
+      rejInput.placeholder = '退回原因（退回必填）';
+      rejInput.style.maxWidth = '240px';
+      actions.appendChild(rejInput);
+
+      var btnRej = document.createElement('button');
+      btnRej.type = 'button';
+      btnRej.className = 'btn btn-secondary btn-sm';
+      btnRej.textContent = '退回草稿';
+      btnRej.addEventListener('click', function () {
+        apiPost('reject_post', { id: p.id, reason: rejInput.value, expected_updated_at: p.updated_at }).then(function (r) {
+          if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '退回失敗'); refreshData(); return; }
+          showFeedback('ok', r.body.notice || '已退回草稿。');
+          refreshData();
+        });
+      });
+      actions.appendChild(btnRej);
+    }
+
+    if (p.status === 'scheduled' && BOOT.user.can_write) {
+      var btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'btn btn-secondary btn-sm';
+      btnCancel.textContent = '取消排程';
+      btnCancel.addEventListener('click', function () {
+        if (!window.confirm('確定取消貼文 #' + p.id + ' 的排程？未被引用的圖片也會一併清理。')) return;
+        apiPost('cancel_post', { id: p.id, expected_updated_at: p.updated_at }).then(function (r) {
+          if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '取消失敗'); refreshData(); return; }
+          showFeedback('ok', r.body.notice || '已取消排程。');
+          refreshData();
+        });
+      });
+      actions.appendChild(btnCancel);
+    }
+
+    if ((p.status === 'partial_failed' || p.status === 'failed') && BOOT.user.can_write) {
+      var btnRetry = document.createElement('button');
+      btnRetry.type = 'button';
+      btnRetry.className = 'btn btn-primary btn-sm';
+      btnRetry.textContent = '僅重試失敗目標';
+      btnRetry.addEventListener('click', function () {
+        apiPost('retry_post', { id: p.id, expected_updated_at: p.updated_at }).then(function (r) {
+          if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '重試失敗'); refreshData(); return; }
+          showFeedback('ok', r.body.notice || '已重新排入佇列。');
+          refreshData();
+        });
+      });
+      actions.appendChild(btnRetry);
+    }
+
+    if (actions.childNodes.length) card.appendChild(actions);
+    return card;
+  }
+
   function renderApprovalQueue() {
     var box = el('approval-queue');
     box.textContent = '';
-    var actionable = state.posts.filter(function (p) {
-      return ['pending_approval', 'scheduled', 'partial_failed', 'failed'].indexOf(p.status) !== -1;
-    });
-    if (!actionable.length) {
+    var groups = getApprovalGroups();
+    if (!groups.total) {
       var empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.textContent = '目前沒有待核可、已排程或失敗待重試的貼文。';
@@ -487,154 +723,179 @@
       return;
     }
 
-    actionable.forEach(function (p) {
-      var card = document.createElement('article');
-      card.className = 'post-card';
-      var hd = document.createElement('div');
-      hd.className = 'post-card-hd';
-      var title = document.createElement('span');
-      title.className = 'post-card-title';
-      title.textContent = '#' + p.id + ' ' + p.title;
-      hd.appendChild(title);
-      hd.appendChild(createStatusBadge(p.status));
-      card.appendChild(hd);
-
-      var meta = document.createElement('div');
-      meta.className = 'post-card-meta';
-      var targetsText = (p.targets || []).map(function (t) { return formatTargetLabel(t.channel_key, t.platform) + '(' + t.target_status + ')'; }).join('、');
-      var typeText = p.is_routine
-        ? '類別：例行（' + (CATS_BY_KEY[p.routine_category] || p.routine_category || '未分類') + '）'
-        : '類別：非例行';
-      ['預定：' + formatScheduledShort(p.scheduled_at), typeText, '目標：' + targetsText, '建立：' + p.created_by].forEach(function (txt) {
-        var s = document.createElement('span'); s.textContent = txt; meta.appendChild(s);
+    // Queue summary & quick filter pills
+    var filterBar = document.createElement('div');
+    filterBar.className = 'queue-filter-bar';
+    filterBar.setAttribute('role', 'group');
+    filterBar.setAttribute('aria-label', '待核可與排程分區篩選');
+    [
+      { key: 'all', label: '全部', count: groups.total, tone: 'all' },
+      { key: 'pending', label: '待核可', count: groups.pending.length, tone: 'pending' },
+      { key: 'failed', label: '失敗待處理', count: groups.failed.length, tone: 'failed' },
+      { key: 'scheduled', label: '已核可排程', count: groups.scheduled.length, tone: 'scheduled' }
+    ].forEach(function (item) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'queue-filter-pill tone-' + item.tone + (item.count > 0 ? ' has-items' : '');
+      btn.setAttribute('data-queue-filter', item.key);
+      btn.setAttribute('aria-pressed', state.queueFilter === item.key ? 'true' : 'false');
+      var lbl = document.createElement('span');
+      lbl.textContent = item.label;
+      var cnt = document.createElement('span');
+      cnt.className = 'queue-pill-count';
+      cnt.textContent = String(item.count);
+      btn.appendChild(lbl);
+      btn.appendChild(cnt);
+      btn.addEventListener('click', function () {
+        state.queueFilter = item.key;
+        if (item.key === 'scheduled') state.scheduledOpen = true;
+        renderApprovalQueue();
       });
-      card.appendChild(meta);
-
-      var bodyP = document.createElement('p');
-      bodyP.className = 'post-card-body';
-      bodyP.textContent = String(p.body || '');
-      card.appendChild(bodyP);
-
-      if (p.ig_body_override && String(p.ig_body_override).trim() !== '') {
-        var igBox = document.createElement('div');
-        igBox.className = 'approval-extra';
-        var igLbl = document.createElement('div');
-        igLbl.className = 'approval-extra-lbl';
-        igLbl.textContent = 'IG 專用文案';
-        var igText = document.createElement('p');
-        igText.className = 'post-card-body';
-        igText.textContent = String(p.ig_body_override);
-        igBox.appendChild(igLbl);
-        igBox.appendChild(igText);
-        card.appendChild(igBox);
-      }
-
-      if (p.link_url && String(p.link_url).trim() !== '') {
-        var linkVal = String(p.link_url).trim();
-        var linkBox = document.createElement('div');
-        linkBox.className = 'approval-link';
-        var linkLbl = document.createElement('span');
-        linkLbl.className = 'approval-extra-lbl';
-        linkLbl.textContent = '連結：';
-        linkBox.appendChild(linkLbl);
-        if (/^https:\/\//i.test(linkVal)) {
-          var a = document.createElement('a');
-          a.href = linkVal;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          a.textContent = linkVal;
-          linkBox.appendChild(a);
-        } else {
-          var plainLink = document.createElement('span');
-          plainLink.textContent = linkVal;
-          linkBox.appendChild(plainLink);
-        }
-        card.appendChild(linkBox);
-      }
-
-      if (p.image_public_url && String(p.image_public_url).trim() !== '') {
-        var imgWrap = document.createElement('div');
-        imgWrap.className = 'approval-media';
-        var img = document.createElement('img');
-        img.className = 'approval-thumb';
-        img.src = String(p.image_public_url).trim();
-        img.alt = '貼文 #' + p.id + ' 配圖預覽';
-        img.loading = 'lazy';
-        imgWrap.appendChild(img);
-        card.appendChild(imgWrap);
-      }
-
-      var actions = document.createElement('div');
-      actions.className = 'btn-group';
-
-      if (p.status === 'pending_approval' && BOOT.user.can_approve_nonroutine) {
-        var btnApp = document.createElement('button');
-        btnApp.type = 'button';
-        btnApp.className = 'btn btn-primary btn-sm';
-        btnApp.textContent = '核可並排程';
-        btnApp.addEventListener('click', function () {
-          apiPost('approve_post', { id: p.id, expected_updated_at: p.updated_at }).then(function (r) {
-            if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '核可失敗'); refreshData(); return; }
-            showFeedback('ok', r.body.notice || '已核可並排程。');
-            refreshData();
-          });
-        });
-        actions.appendChild(btnApp);
-
-        var rejInput = document.createElement('input');
-        rejInput.type = 'text';
-        rejInput.placeholder = '退回原因（退回必填）';
-        rejInput.style.maxWidth = '240px';
-        actions.appendChild(rejInput);
-
-        var btnRej = document.createElement('button');
-        btnRej.type = 'button';
-        btnRej.className = 'btn btn-secondary btn-sm';
-        btnRej.textContent = '退回草稿';
-        btnRej.addEventListener('click', function () {
-          apiPost('reject_post', { id: p.id, reason: rejInput.value, expected_updated_at: p.updated_at }).then(function (r) {
-            if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '退回失敗'); refreshData(); return; }
-            showFeedback('ok', r.body.notice || '已退回草稿。');
-            refreshData();
-          });
-        });
-        actions.appendChild(btnRej);
-      }
-
-      if (p.status === 'scheduled' && BOOT.user.can_write) {
-        var btnCancel = document.createElement('button');
-        btnCancel.type = 'button';
-        btnCancel.className = 'btn btn-secondary btn-sm';
-        btnCancel.textContent = '取消排程';
-        btnCancel.addEventListener('click', function () {
-          if (!window.confirm('確定取消貼文 #' + p.id + ' 的排程？未被引用的圖片也會一併清理。')) return;
-          apiPost('cancel_post', { id: p.id, expected_updated_at: p.updated_at }).then(function (r) {
-            if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '取消失敗'); refreshData(); return; }
-            showFeedback('ok', r.body.notice || '已取消排程。');
-            refreshData();
-          });
-        });
-        actions.appendChild(btnCancel);
-      }
-
-      if ((p.status === 'partial_failed' || p.status === 'failed') && BOOT.user.can_write) {
-        var btnRetry = document.createElement('button');
-        btnRetry.type = 'button';
-        btnRetry.className = 'btn btn-primary btn-sm';
-        btnRetry.textContent = '僅重試失敗目標';
-        btnRetry.addEventListener('click', function () {
-          apiPost('retry_post', { id: p.id, expected_updated_at: p.updated_at }).then(function (r) {
-            if (!r.ok || !r.body.ok) { showFeedback('danger', (r.body && r.body.error) || '重試失敗'); refreshData(); return; }
-            showFeedback('ok', r.body.notice || '已重新排入佇列。');
-            refreshData();
-          });
-        });
-        actions.appendChild(btnRetry);
-      }
-
-      if (actions.childNodes.length) card.appendChild(actions);
-      box.appendChild(card);
+      filterBar.appendChild(btn);
     });
+    box.appendChild(filterBar);
+
+    var targetGroup = APPR ? APPR.findPostGroup(groups, state.highlightedPostId) : null;
+    var sections = APPR ? APPR.visibleSectionsForFilter(state.queueFilter) : ['pending', 'failed', 'scheduled'];
+    var singleSectionMode = state.queueFilter !== 'all';
+
+    sections.forEach(function (secKey) {
+      var list = groups[secKey] || [];
+      var meta = QUEUE_SECTION_META[secKey];
+      // In 'all' mode, hide empty pending/failed sections to keep view focused; always show when filtered directly.
+      if (!list.length && !singleSectionMode) return;
+
+      if (secKey === 'scheduled' && !singleSectionMode) {
+        var isOpen = state.scheduledOpen !== null
+          ? Boolean(state.scheduledOpen)
+          : (APPR ? APPR.defaultScheduledOpen(groups, targetGroup) : false);
+
+        var details = document.createElement('details');
+        details.className = 'approval-section approval-collapsible ' + meta.cls;
+        details.setAttribute('data-approval-section', secKey);
+        details.open = isOpen;
+
+        var summary = document.createElement('summary');
+        summary.className = 'approval-section-hd';
+        var left = document.createElement('div');
+        left.className = 'approval-section-left';
+        var titleSpan = document.createElement('span');
+        titleSpan.className = 'approval-section-title';
+        titleSpan.textContent = meta.title;
+        var countSpan = document.createElement('span');
+        countSpan.className = 'approval-section-count';
+        countSpan.textContent = list.length + ' 筆';
+        left.appendChild(titleSpan);
+        left.appendChild(countSpan);
+        summary.appendChild(left);
+
+        var hintSpan = document.createElement('span');
+        hintSpan.className = 'approval-toggle-hint';
+        hintSpan.textContent = isOpen ? '點擊收合' : '點擊展開';
+        summary.appendChild(hintSpan);
+        details.appendChild(summary);
+
+        details.addEventListener('toggle', function () {
+          state.scheduledOpen = details.open;
+          hintSpan.textContent = details.open ? '點擊收合' : '點擊展開';
+        });
+
+        var sub = document.createElement('p');
+        sub.className = 'approval-section-sub';
+        sub.textContent = meta.subtitle;
+        details.appendChild(sub);
+
+        var cardsWrap = document.createElement('div');
+        cardsWrap.className = 'post-list';
+        list.forEach(function (p) {
+          cardsWrap.appendChild(buildApprovalCard(p, Number(p.id) === Number(state.highlightedPostId)));
+        });
+        details.appendChild(cardsWrap);
+        box.appendChild(details);
+        return;
+      }
+
+      var sec = document.createElement('section');
+      sec.className = 'approval-section ' + meta.cls;
+      sec.setAttribute('data-approval-section', secKey);
+      sec.setAttribute('aria-label', meta.title);
+
+      var hd = document.createElement('div');
+      hd.className = 'approval-section-hd';
+      var leftHd = document.createElement('div');
+      leftHd.className = 'approval-section-left';
+      var h3 = document.createElement('h3');
+      h3.className = 'approval-section-title';
+      h3.textContent = meta.title;
+      var cntBadge = document.createElement('span');
+      cntBadge.className = 'approval-section-count';
+      cntBadge.textContent = list.length + ' 筆';
+      leftHd.appendChild(h3);
+      leftHd.appendChild(cntBadge);
+      hd.appendChild(leftHd);
+
+      var subHd = document.createElement('span');
+      subHd.className = 'approval-section-sub-inline';
+      subHd.textContent = meta.subtitle;
+      hd.appendChild(subHd);
+      sec.appendChild(hd);
+
+      if (!list.length) {
+        var emptySec = document.createElement('div');
+        emptySec.className = 'empty-state';
+        emptySec.textContent = meta.emptyText;
+        sec.appendChild(emptySec);
+      } else {
+        var listWrap = document.createElement('div');
+        listWrap.className = 'post-list';
+        list.forEach(function (p) {
+          listWrap.appendChild(buildApprovalCard(p, Number(p.id) === Number(state.highlightedPostId)));
+        });
+        sec.appendChild(listWrap);
+      }
+      box.appendChild(sec);
+    });
+  }
+
+  function focusApprovalPost(postId) {
+    if (!postId) return;
+    var groups = getApprovalGroups();
+    var targetGroup = APPR ? APPR.findPostGroup(groups, postId) : null;
+    if (!targetGroup) {
+      state.highlightedPostId = null;
+      var existing = null;
+      for (var i = 0; i < state.posts.length; i++) {
+        if (Number(state.posts[i].id) === Number(postId)) { existing = state.posts[i]; break; }
+      }
+      if (existing) {
+        var stLabel = STATUS_LABELS[existing.status] || existing.status;
+        showDeepLinkNotice('貼文 #' + postId + ' 目前狀態為「' + stLabel + '」，已不在待核可佇列中。', existing);
+      } else {
+        showDeepLinkNotice('找不到貼文 #' + postId + '，可能已移除或連結編號無效。', null);
+      }
+      return;
+    }
+
+    state.highlightedPostId = Number(postId);
+    state.queueFilter = 'all';
+    if (targetGroup === 'scheduled') state.scheduledOpen = true;
+    renderApprovalQueue();
+
+    var secTitle = (QUEUE_SECTION_META[targetGroup] && QUEUE_SECTION_META[targetGroup].title) || '佇列';
+    showDeepLinkNotice('已為您定位至貼文 #' + postId + '（' + secTitle + '）。', null);
+
+    var card = document.querySelector('#approval-queue [data-post-id="' + Number(postId) + '"]');
+    if (card) {
+      var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      try {
+        card.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
+      } catch (e) {
+        card.scrollIntoView(true);
+      }
+      try {
+        card.focus({ preventScroll: true });
+      } catch (e) {}
+    }
   }
 
   function renderAuditLogs() {
@@ -861,9 +1122,25 @@
   el('audit-filter-cat').addEventListener('change', function (ev) { state.auditCat = ev.target.value; renderAuditLogs(); });
 
   // Deep-link support from review notification URL: index.php?tab=approval&post_id=N
-  var params = new URLSearchParams(window.location.search);
-  if (params.get('tab') === 'approval') switchTab('approval');
-  else if (params.get('tab') === 'calendar') switchTab('calendar');
+  var deep = APPR
+    ? APPR.parseApprovalDeepLink(window.location.search)
+    : (function () {
+        var p = new URLSearchParams(window.location.search);
+        var pid = p.get('post_id');
+        return {
+          tab: p.get('tab'),
+          postId: (pid && /^[1-9]\d*$/.test(pid)) ? Number(pid) : null
+        };
+      })();
+
+  if (deep.tab === 'approval') {
+    switchTab('approval');
+    if (deep.postId) {
+      window.requestAnimationFrame(function () { focusApprovalPost(deep.postId); });
+    }
+  } else if (deep.tab === 'calendar') {
+    switchTab('calendar');
+  }
 
   updateBadges();
   updateComposeUI();
