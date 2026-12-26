@@ -511,6 +511,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
     $snapshotState = 'missing';
     $snapshotError = null;
     $staleReason = null;
+    $genDt = null;
     $generatedAtIso = null;
     $ageSeconds = null;
     $weekLabel = null;
@@ -602,8 +603,16 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
     $channelsByKey = is_array($config['channels_by_key'] ?? null) ? $config['channels_by_key'] : [];
     $liveByTarget = is_array($live['by_target'] ?? null) ? $live['by_target'] : [];
     $snapshotUsable = ($snapshotState === 'ok' || $snapshotState === 'stale');
+    // M1：只有快照狀態為 ok 且 generated_at（換算台灣時間 UTC+8）與今天同一天，才採信快照的 missing_today；
+    // 過期（stale）或跨日（例如昨晚 23:00 產、今早 09:00 讀）一律降為 null，嚴禁以舊 false 偽裝今日已發。
+    $taipeiTz = new DateTimeZone('Asia/Taipei');
+    $todaySnapshotValid = (
+        $snapshotState === 'ok'
+        && $genDt !== null
+        && $genDt->setTimezone($taipeiTz)->format('Y-m-d') === $nowDt->setTimezone($taipeiTz)->format('Y-m-d')
+    );
 
-    $buildChannel = static function (array $base, ?array $snap) use ($channelsByKey, $liveByTarget, $tz): array {
+    $buildChannel = static function (array $base, ?array $snap) use ($channelsByKey, $liveByTarget, $tz, $todaySnapshotValid): array {
         $id = $base['id'];
         $platform = social_warroom_normalize_platform($snap['platform'] ?? null, $base['platform']);
         $name = social_warroom_sanitize_text($snap['name'] ?? null, 80) ?? $base['name'];
@@ -708,7 +717,9 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
             'last_post_at' => $lastPostAt,
             'last_post_url' => $lastPostUrl,
             'last_post_title' => $snap !== null ? social_warroom_sanitize_text($snap['last_post_title'] ?? null, 120) : null,
-            'missing_today' => $snap !== null ? social_warroom_parse_nullable_bool($snap['missing_today'] ?? null) : null,
+            'missing_today' => ($snap !== null && $todaySnapshotValid)
+                ? social_warroom_parse_nullable_bool($snap['missing_today'] ?? null)
+                : null,
             'scheduled_count' => $mergedScheduled,
             'pending_approval_count' => $mergedPending,
             'platform_scheduled_count' => $platformScheduled,
@@ -823,6 +834,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
         'weekly_summary' => $weeklySummary,
         'summary' => [
             'total_channels' => count($channels),
+            'today_snapshot_valid' => $todaySnapshotValid,
             'association_total' => $assocTotal,
             'pray4kids_total' => $prayTotal,
             'association_posted_today' => $assocPosted,
@@ -990,8 +1002,20 @@ function social_render_warroom_body(array $warroom): string
           <div class="kpi-value kpi-danger"><?= h("尚缺 {$assocMissing} 家") ?></div>
           <div class="kpi-sub">缺漏：<?= h(implode('、', $missingNames)) ?></div>
         <?php else: ?>
+          <?php
+            $todayValid = ($sum['today_snapshot_valid'] ?? null) === true;
+            if ($assocPosted > 0) {
+                $unknownSub = "已確認 {$assocPosted}／{$assocTotal}，其餘未知";
+            } elseif ($state === 'stale') {
+                $unknownSub = '快照已過期，今日發文狀態未知';
+            } elseif ($state === 'ok' && !$todayValid) {
+                $unknownSub = '快照為跨日前一日資料，待今日巡檢更新';
+            } else {
+                $unknownSub = '待接入每日補漏巡檢快照';
+            }
+          ?>
           <div class="kpi-value kpi-muted">未巡檢／未知</div>
-          <div class="kpi-sub"><?= $assocPosted > 0 ? h("已確認 {$assocPosted}／{$assocTotal}，其餘未知") : '待接入每日補漏巡檢快照' ?></div>
+          <div class="kpi-sub"><?= h($unknownSub) ?></div>
         <?php endif; ?>
       </div>
 

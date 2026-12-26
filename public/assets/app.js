@@ -270,7 +270,15 @@
     } else if (sum.association_all_posted_today === false) {
       addKpiCard('今日九家發齊狀態', '尚缺 ' + assocMissing + ' 家', 'kpi-danger', '缺漏：' + missingNames.join('、'));
     } else {
-      addKpiCard('今日九家發齊狀態', '未巡檢／未知', 'kpi-muted', assocPosted > 0 ? ('已確認 ' + assocPosted + '／' + assocTotal + '，其餘未知') : '待接入每日補漏巡檢快照');
+      var unknownSub = '待接入每日補漏巡檢快照';
+      if (assocPosted > 0) {
+        unknownSub = '已確認 ' + assocPosted + '／' + assocTotal + '，其餘未知';
+      } else if (snapState === 'stale') {
+        unknownSub = '快照已過期，今日發文狀態未知';
+      } else if (snapState === 'ok' && sum.today_snapshot_valid === false) {
+        unknownSub = '快照為跨日前一日資料，待今日巡檢更新';
+      }
+      addKpiCard('今日九家發齊狀態', '未巡檢／未知', 'kpi-muted', unknownSub);
     }
 
     addKpiCard(

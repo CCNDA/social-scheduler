@@ -410,6 +410,56 @@ try {
     $allPosted = social_warroom_load($config, $pdo, $fixedNow);
     assert_true($allPosted['summary']['association_all_posted_today'] === true, 'association_all_posted_today=true when all 9 association channels have missing_today=false');
     assert_true($allPosted['summary']['association_posted_today'] === 9, 'association_posted_today=9');
+    assert_true($allPosted['summary']['today_snapshot_valid'] === true, 'Same-day ok snapshot has today_snapshot_valid=true');
+
+    // -------------------------------------------------------------------------
+    // 6b. M1 regression guards: stale snapshot & cross-day snapshot (yesterday 23:00 -> today 09:00 UTC+8)
+    //     MUST NOT report missing_today=false as "今日已發" or "9/9 已發齊"
+    // -------------------------------------------------------------------------
+    // Case A: Stale snapshot (3 days old, all 9 had missing_today=false)
+    $staleAllPostedSnap = $fullSnapshot;
+    $staleAllPostedSnap['generated_at'] = '2026-12-23T19:30:00+08:00';
+    file_put_contents($snapshotPath, json_encode($staleAllPostedSnap, JSON_UNESCAPED_UNICODE));
+    $staleLoaded = social_warroom_load($config, $pdo, $fixedNow);
+    assert_true($staleLoaded['snapshot_state'] === 'stale', '3-day-old snapshot yields snapshot_state=stale');
+    assert_true($staleLoaded['summary']['today_snapshot_valid'] === false, 'Stale snapshot has today_snapshot_valid=false');
+    assert_true($staleLoaded['summary']['association_all_posted_today'] === null, 'Stale snapshot MUST NOT show association_all_posted_today=true');
+    assert_true($staleLoaded['summary']['association_posted_today'] === 0, 'Stale snapshot sets association_posted_today=0');
+    assert_true($staleLoaded['summary']['association_unknown_today'] === 9, 'Stale snapshot marks all 9 association channels unknown today');
+    foreach ($staleLoaded['channels'] as $ch) {
+        assert_true($ch['missing_today'] === null, "Stale snapshot clears missing_today to null for {$ch['id']}");
+    }
+    $htmlStaleM1 = social_render_warroom_body($staleLoaded);
+    assert_true(!str_contains($htmlStaleM1, '已發齊'), 'Stale snapshot HTML MUST NOT render 已發齊');
+    assert_true(!str_contains($htmlStaleM1, '今日已發'), 'Stale snapshot HTML MUST NOT render 今日已發');
+    assert_true(str_contains($htmlStaleM1, '快照已過期，今日發文狀態未知'), 'Stale snapshot HTML renders stale unknown subtext');
+
+    // Case B: Cross-day snapshot (generated yesterday 23:00+08:00, read today 09:00+08:00 -> <24h ok, but different Taiwan calendar day)
+    $crossDaySnap = $fullSnapshot;
+    $crossDaySnap['generated_at'] = '2026-12-25T23:00:00+08:00';
+    file_put_contents($snapshotPath, json_encode($crossDaySnap, JSON_UNESCAPED_UNICODE));
+    $nextMorning = new DateTimeImmutable('2026-12-26T09:00:00+08:00', $tz);
+    $crossLoaded = social_warroom_load($config, $pdo, $nextMorning);
+    assert_true($crossLoaded['snapshot_state'] === 'ok', 'Yesterday 23:00 -> today 09:00 (10h age) keeps snapshot_state=ok');
+    assert_true($crossLoaded['summary']['today_snapshot_valid'] === false, 'Cross-day snapshot has today_snapshot_valid=false');
+    assert_true($crossLoaded['summary']['association_all_posted_today'] === null, 'Cross-day snapshot MUST NOT claim today all posted');
+    assert_true($crossLoaded['summary']['association_posted_today'] === 0, 'Cross-day snapshot resets association_posted_today=0');
+    assert_true($crossLoaded['summary']['association_unknown_today'] === 9, 'Cross-day snapshot marks all 9 association channels unknown today');
+    foreach ($crossLoaded['channels'] as $ch) {
+        assert_true($ch['missing_today'] === null, "Cross-day snapshot clears missing_today to null for {$ch['id']}");
+    }
+    $htmlCrossM1 = social_render_warroom_body($crossLoaded);
+    assert_true(!str_contains($htmlCrossM1, '已發齊'), 'Cross-day snapshot HTML MUST NOT render 已發齊');
+    assert_true(!str_contains($htmlCrossM1, '今日已發'), 'Cross-day snapshot HTML MUST NOT render 今日已發');
+    assert_true(str_contains($htmlCrossM1, '快照為跨日前一日資料，待今日巡檢更新'), 'Cross-day snapshot HTML renders cross-day subtext');
+
+    // Also verify UTC timestamp equivalent to Taiwan yesterday 23:00 (15:00Z) read at Taiwan today 09:00 (01:00Z)
+    $crossDayUtcSnap = $fullSnapshot;
+    $crossDayUtcSnap['generated_at'] = '2026-12-25T15:00:00Z';
+    file_put_contents($snapshotPath, json_encode($crossDayUtcSnap, JSON_UNESCAPED_UNICODE));
+    $crossUtcLoaded = social_warroom_load($config, $pdo, new DateTimeImmutable('2026-12-26T01:00:00Z'));
+    assert_true($crossUtcLoaded['snapshot_state'] === 'ok' && $crossUtcLoaded['summary']['today_snapshot_valid'] === false, 'UTC cross-day (Taiwan 23:00 -> 09:00) yields today_snapshot_valid=false');
+    assert_true($crossUtcLoaded['summary']['association_all_posted_today'] === null, 'UTC cross-day keeps association_all_posted_today=null');
 
     // -------------------------------------------------------------------------
     // 7. Partial snapshot (3 channels + 1 extra channel) -> aligns all 11 canonical + appends extra
