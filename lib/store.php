@@ -181,6 +181,22 @@ function social_parse_scheduled_at(string $input, array $config): ?string
     return null;
 }
 
+/**
+ * Assert that a parsed ISO 8601 scheduled timestamp is strictly in the future
+ * relative to the current time in the configured timezone.
+ *
+ * @param array<string, mixed> $config
+ */
+function social_assert_future_scheduled_at(string $scheduledIso, array $config, ?DateTimeImmutable $now = null): void
+{
+    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+    $targetDt = new DateTimeImmutable($scheduledIso);
+    $nowDt = ($now ?? new DateTimeImmutable('now', $tz))->setTimezone($tz);
+    if ($targetDt <= $nowDt) {
+        throw new SocialValidationException(['預定發布時間不可早於或等於現在，請選擇未來的日期與時間。']);
+    }
+}
+
 function social_effective_ig_body(string $body, string $igOverride): string
 {
     return $igOverride !== '' ? $igOverride : $body;
@@ -724,6 +740,7 @@ function social_update_post(PDO $pdo, array $config, array $user, int $postId, a
                 $auditNote = '核可後改動內容強制退回草稿，異動欄位：' . implode(', ', $changedContentFields);
                 $notice = '已修改核可貼文內容，狀態已強制退回「草稿」，須重新核可才會排程發布。';
             } elseif ($timeChanged) {
+                social_assert_future_scheduled_at($clean['scheduled_at'], $config);
                 $canDirectReschedule = ($actorRole === 'approver')
                     || ($actorRole === 'editor' && $approvalType === 'self_routine');
                 if ($canDirectReschedule) {
@@ -1059,6 +1076,7 @@ function social_reschedule_post(PDO $pdo, array $config, array $user, int $postI
     if ($newIso === null) {
         throw new SocialValidationException(['請提供有效的預定發布日期與時間。']);
     }
+    social_assert_future_scheduled_at($newIso, $config);
 
     $actorEmail = (string) $user['email'];
     $actorRole = in_array($user['role'], ['approver', 'editor'], true) ? (string) $user['role'] : 'editor';

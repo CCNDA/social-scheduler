@@ -167,17 +167,60 @@ try {
     $selfRes = social_approve_post($pdo, $config, $editor, $pRout['id'], (string) $pRout['updated_at']);
     assert_true($selfRes['post']['status'] === 'scheduled' && $selfRes['post']['approval_type'] === 'self_routine', 'Editor self-approves routine post');
 
+    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+    $futureResched1 = (new DateTimeImmutable('+3 days', $tz))->format('Y-m-d') . ' 21:00';
+    $futureResched2 = (new DateTimeImmutable('+5 days', $tz))->format('Y-m-d') . ' 19:30';
+    $pastHour = (new DateTimeImmutable('-1 hour', $tz))->format('Y-m-d H:i');
+    $currentMin = (new DateTimeImmutable('now', $tz))->format('Y-m-d H:i');
+
+    // Past & current-minute reschedule MUST fail (400 validation) without mutating post (for both approver and editor)
+    $origAppUpdated = (string) $appRes['post']['updated_at'];
+    $origAppSched = (string) $appRes['post']['scheduled_at'];
+    foreach (['2026-12-01 09:00', $pastHour, $currentMin] as $badTime) {
+        $approverPastBlocked = false;
+        try {
+            social_reschedule_post($pdo, $config, $approver, $pNon['id'], $badTime, $origAppUpdated);
+        } catch (SocialValidationException $e) {
+            $approverPastBlocked = str_contains($e->getMessage(), '不可早於或等於現在');
+        }
+        assert_true($approverPastBlocked, "Approver rescheduling to past/current time ({$badTime}) must throw SocialValidationException");
+
+        $editorPastBlocked = false;
+        try {
+            social_reschedule_post($pdo, $config, $editor, $pNon['id'], $badTime, $origAppUpdated);
+        } catch (SocialValidationException $e) {
+            $editorPastBlocked = str_contains($e->getMessage(), '不可早於或等於現在');
+        }
+        assert_true($editorPastBlocked, "Editor rescheduling to past/current time ({$badTime}) must throw SocialValidationException");
+    }
+    $afterPastCheck = social_get_post($pdo, $pNon['id']);
+    assert_true(
+        $afterPastCheck !== null
+        && $afterPastCheck['status'] === 'scheduled'
+        && $afterPastCheck['scheduled_at'] === $origAppSched
+        && $afterPastCheck['updated_at'] === $origAppUpdated,
+        'Rejected past-time reschedule must not modify status, scheduled_at, or updated_at'
+    );
+
+    // Approver CAN reschedule to a future time cleanly
+    $approverFutureRes = social_reschedule_post($pdo, $config, $approver, $pNon['id'], $futureResched2, $origAppUpdated);
+    assert_true(
+        $approverFutureRes['post']['status'] === 'scheduled' && str_contains($approverFutureRes['post']['scheduled_at'], '19:30:00'),
+        'Approver rescheduling to future time succeeds and preserves scheduled status'
+    );
+    $appRes = $approverFutureRes;
+
     // Stale reschedule MUST fail (409)
     $staleReschedBlocked = false;
     try {
-        social_reschedule_post($pdo, $config, $editor, $pRout['id'], '2026-12-17 21:00', (string) $pRout['updated_at']);
+        social_reschedule_post($pdo, $config, $editor, $pRout['id'], $futureResched1, (string) $pRout['updated_at']);
     } catch (SocialConflictException) {
         $staleReschedBlocked = true;
     }
     assert_true($staleReschedBlocked, 'Rescheduling with stale expected_updated_at must throw SocialConflictException');
 
-    // Editor CAN directly reschedule self_routine post without downgrade
-    $reschedSelf = social_reschedule_post($pdo, $config, $editor, $pRout['id'], '2026-12-17 21:00', (string) $selfRes['post']['updated_at']);
+    // Editor CAN directly reschedule self_routine post to a future time without downgrade
+    $reschedSelf = social_reschedule_post($pdo, $config, $editor, $pRout['id'], $futureResched1, (string) $selfRes['post']['updated_at']);
     assert_true($reschedSelf['post']['status'] === 'scheduled' && str_contains($reschedSelf['post']['scheduled_at'], '21:00:00'), 'Editor direct reschedule on self_routine keeps scheduled');
 
     // Audit filter by approval_type=self_routine & routine_category

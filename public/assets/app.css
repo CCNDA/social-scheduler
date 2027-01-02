@@ -1063,7 +1063,109 @@ footer {
   }
 }
 
+/* UX #2: Failed target detail box & inline reschedule panel */
+.approval-fail-box {
+  background: var(--danger-bg);
+  border: 1px solid #ecc6c6;
+  border-left: 3px solid var(--danger);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin: 0 0 12px;
+}
+.approval-fail-hd {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--danger);
+  margin-bottom: 6px;
+}
+.approval-fail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.approval-fail-item {
+  background: #ffffff;
+  border: 1px solid #f0d4d4;
+  border-radius: 4px;
+  padding: 8px 10px;
+}
+.approval-fail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+}
+.approval-fail-target {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--danger);
+}
+.approval-fail-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+.approval-fail-msg {
+  font-size: 13px;
+  color: var(--ink);
+  margin: 0;
+  word-break: break-word;
+}
+
+.reschedule-panel {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--brand);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.reschedule-hint {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 10px;
+}
+.reschedule-hint.is-warn {
+  color: var(--accent);
+  font-weight: 700;
+}
+.reschedule-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.reschedule-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  min-width: 0;
+}
+.reschedule-field input {
+  width: auto;
+  min-width: 130px;
+}
+.reschedule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.reschedule-err {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--danger);
+  margin: 8px 0 0;
+}
+
 @media (max-width: 520px) {
   .approval-section { padding: 10px; }
   .queue-filter-pill { font-size: 13px; padding: 5px 10px; }
+  .reschedule-fields { flex-direction: column; align-items: stretch; }
+  .reschedule-field input { width: 100%; min-width: 0; }
 }

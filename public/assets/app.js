@@ -486,13 +486,13 @@
     },
     failed: {
       title: '失敗待處理',
-      subtitle: '發布異常或部分失敗，可檢視後僅重試失敗目標',
+      subtitle: '發布異常或部分失敗，可查看失敗原因並僅重試失敗目標',
       emptyText: '目前沒有失敗待處理的貼文。',
       cls: 'is-failed'
     },
     scheduled: {
       title: '已核可排程',
-      subtitle: '已核可等待排程時間自動發布，可取消排程',
+      subtitle: '已核可等待排程時間自動發布，可調整時間或取消排程',
       emptyText: '目前沒有已核可排程貼文。',
       cls: 'is-scheduled'
     }
@@ -576,7 +576,10 @@
 
     var meta = document.createElement('div');
     meta.className = 'post-card-meta';
-    var targetsText = (p.targets || []).map(function (t) { return formatTargetLabel(t.channel_key, t.platform) + '(' + t.target_status + ')'; }).join('、');
+    var targetsText = (p.targets || []).map(function (t) {
+      var stLabel = APPR ? APPR.formatTargetStatus(t.target_status) : t.target_status;
+      return formatTargetLabel(t.channel_key, t.platform) + '（' + stLabel + '）';
+    }).join('、');
     var typeText = p.is_routine
       ? '類別：例行（' + (CATS_BY_KEY[p.routine_category] || p.routine_category || '未分類') + '）'
       : '類別：非例行';
@@ -639,8 +642,64 @@
       card.appendChild(imgWrap);
     }
 
+    if (p.status === 'failed' || p.status === 'partial_failed') {
+      var failedTargets = APPR ? APPR.extractFailedTargets(p) : [];
+      var failBox = document.createElement('div');
+      failBox.className = 'approval-fail-box';
+      failBox.setAttribute('role', 'region');
+      failBox.setAttribute('aria-label', '貼文 #' + p.id + ' 發布失敗原因');
+
+      var failHd = document.createElement('div');
+      failHd.className = 'approval-fail-hd';
+      failHd.textContent = failedTargets.length
+        ? ('發布失敗明細（共 ' + failedTargets.length + ' 個目標）')
+        : '發布失敗明細';
+      failBox.appendChild(failHd);
+
+      if (!failedTargets.length) {
+        var failFallback = document.createElement('p');
+        failFallback.className = 'approval-fail-msg';
+        failFallback.textContent = '此貼文標記為失敗，尚無目標錯誤明細，請檢視稽核紀錄或稍後重試。';
+        failBox.appendChild(failFallback);
+      } else {
+        var failList = document.createElement('ul');
+        failList.className = 'approval-fail-list';
+        failedTargets.forEach(function (ft) {
+          var li = document.createElement('li');
+          li.className = 'approval-fail-item';
+
+          var headRow = document.createElement('div');
+          headRow.className = 'approval-fail-row';
+          var tName = document.createElement('span');
+          tName.className = 'approval-fail-target';
+          tName.textContent = formatTargetLabel(ft.channel_key, ft.platform) + '（' + ft.status_label + '）';
+          headRow.appendChild(tName);
+
+          var metaBits = [];
+          if (ft.error_code) metaBits.push('代碼：' + ft.error_code);
+          if (ft.attempt_count > 0) metaBits.push('已嘗試 ' + ft.attempt_count + ' 次');
+          if (metaBits.length) {
+            var metaSpan = document.createElement('span');
+            metaSpan.className = 'approval-fail-meta';
+            metaSpan.textContent = metaBits.join(' ・ ');
+            headRow.appendChild(metaSpan);
+          }
+          li.appendChild(headRow);
+
+          var msgP = document.createElement('p');
+          msgP.className = 'approval-fail-msg';
+          msgP.textContent = ft.error_message || '未回傳具體錯誤訊息，請檢查權杖狀態或稽核紀錄。';
+          li.appendChild(msgP);
+          failList.appendChild(li);
+        });
+        failBox.appendChild(failList);
+      }
+      card.appendChild(failBox);
+    }
+
     var actions = document.createElement('div');
     actions.className = 'btn-group';
+    var reschedulePanel = null;
 
     if (p.status === 'pending_approval' && BOOT.user.can_approve_nonroutine) {
       var btnApp = document.createElement('button');
@@ -677,6 +736,151 @@
     }
 
     if (p.status === 'scheduled' && BOOT.user.can_write) {
+      var reschedMode = APPR ? APPR.rescheduleModeForUser(BOOT.user, p) : 'direct';
+      if (reschedMode !== 'forbidden') {
+        var panelId = 'reschedule-panel-' + p.id;
+        var btnResched = document.createElement('button');
+        btnResched.type = 'button';
+        btnResched.className = 'btn btn-secondary btn-sm';
+        btnResched.textContent = '調整時間';
+        btnResched.setAttribute('aria-expanded', 'false');
+        btnResched.setAttribute('aria-controls', panelId);
+        actions.appendChild(btnResched);
+
+        reschedulePanel = document.createElement('div');
+        reschedulePanel.id = panelId;
+        reschedulePanel.className = 'reschedule-panel hidden';
+        reschedulePanel.setAttribute('data-reschedule-post-id', String(p.id));
+
+        var hintP = document.createElement('p');
+        hintP.className = 'reschedule-hint' + (reschedMode === 'downgrade' ? ' is-warn' : '');
+        hintP.textContent = reschedMode === 'downgrade'
+          ? '提醒：此貼文由主管核可，編輯調整時間後將退回草稿，須重新送審。'
+          : '直接更新預定發布時間，不會退回草稿。';
+        reschedulePanel.appendChild(hintP);
+
+        var split = APPR ? APPR.splitScheduledDateTime(p.scheduled_at) : { date: '', time: '' };
+        var fieldsRow = document.createElement('div');
+        fieldsRow.className = 'reschedule-fields';
+
+        var dateField = document.createElement('label');
+        dateField.className = 'reschedule-field';
+        var dateLbl = document.createElement('span');
+        dateLbl.textContent = '日期';
+        var dateInp = document.createElement('input');
+        dateInp.type = 'date';
+        dateInp.value = split.date;
+        dateInp.min = APPR ? APPR.todayInTimeZone(new Date(), BOOT.timezone) : (BOOT.today || '');
+        dateInp.setAttribute('aria-label', '調整貼文 #' + p.id + ' 預定發布日期');
+        dateField.appendChild(dateLbl);
+        dateField.appendChild(dateInp);
+        fieldsRow.appendChild(dateField);
+
+        var timeField = document.createElement('label');
+        timeField.className = 'reschedule-field';
+        var timeLbl = document.createElement('span');
+        timeLbl.textContent = '時間';
+        var timeInp = document.createElement('input');
+        timeInp.type = 'time';
+        timeInp.value = split.time;
+        timeInp.setAttribute('aria-label', '調整貼文 #' + p.id + ' 預定發布時間');
+        timeField.appendChild(timeLbl);
+        timeField.appendChild(timeInp);
+        fieldsRow.appendChild(timeField);
+
+        var reschedBtns = document.createElement('div');
+        reschedBtns.className = 'reschedule-actions';
+        var btnSaveTime = document.createElement('button');
+        btnSaveTime.type = 'button';
+        btnSaveTime.className = 'btn btn-primary btn-sm';
+        btnSaveTime.textContent = '確認調整';
+        var btnCloseTime = document.createElement('button');
+        btnCloseTime.type = 'button';
+        btnCloseTime.className = 'btn btn-secondary btn-sm';
+        btnCloseTime.textContent = '取消';
+        reschedBtns.appendChild(btnSaveTime);
+        reschedBtns.appendChild(btnCloseTime);
+        fieldsRow.appendChild(reschedBtns);
+        reschedulePanel.appendChild(fieldsRow);
+
+        var errP = document.createElement('p');
+        errP.className = 'reschedule-err hidden';
+        errP.setAttribute('role', 'alert');
+        reschedulePanel.appendChild(errP);
+
+        function closeReschedPanel() {
+          reschedulePanel.classList.add('hidden');
+          btnResched.setAttribute('aria-expanded', 'false');
+          errP.textContent = '';
+          errP.classList.add('hidden');
+        }
+
+        btnResched.addEventListener('click', function () {
+          var isHidden = reschedulePanel.classList.contains('hidden');
+          if (isHidden) {
+            var cur = APPR ? APPR.splitScheduledDateTime(p.scheduled_at) : { date: '', time: '' };
+            dateInp.min = APPR ? APPR.todayInTimeZone(new Date(), BOOT.timezone) : (BOOT.today || '');
+            dateInp.value = cur.date;
+            timeInp.value = cur.time;
+            errP.textContent = '';
+            errP.classList.add('hidden');
+            reschedulePanel.classList.remove('hidden');
+            btnResched.setAttribute('aria-expanded', 'true');
+            dateInp.focus();
+          } else {
+            closeReschedPanel();
+          }
+        });
+
+        btnCloseTime.addEventListener('click', closeReschedPanel);
+
+        btnSaveTime.addEventListener('click', function () {
+          var schedVal = APPR ? APPR.buildRescheduleValue(dateInp.value, timeInp.value) : (dateInp.value + ' ' + timeInp.value);
+          if (!schedVal) {
+            errP.textContent = '請選擇有效的預定發布日期與時間。';
+            errP.classList.remove('hidden');
+            return;
+          }
+          if (APPR && !APPR.isRescheduleTimeFuture(schedVal, new Date(), BOOT.timezone)) {
+            errP.textContent = '預定發布時間不可早於或等於現在，請選擇未來的日期與時間。';
+            errP.classList.remove('hidden');
+            return;
+          }
+          var orig = APPR ? APPR.splitScheduledDateTime(p.scheduled_at) : { date: '', time: '' };
+          if (orig.date && orig.time && schedVal === (orig.date + ' ' + orig.time)) {
+            errP.textContent = '排程時間未變更，請選擇新的日期或時間。';
+            errP.classList.remove('hidden');
+            return;
+          }
+          errP.textContent = '';
+          errP.classList.add('hidden');
+          btnSaveTime.disabled = true;
+          apiPost('reschedule_post', {
+            id: p.id,
+            scheduled_at: schedVal,
+            expected_updated_at: p.updated_at
+          }).then(function (r) {
+            btnSaveTime.disabled = false;
+            if (!r.ok || !r.body.ok) {
+              var errMsg = (r.body && r.body.error) || '調整排程時間失敗';
+              if (r.status === 400) {
+                errP.textContent = errMsg;
+                errP.classList.remove('hidden');
+                return;
+              }
+              showFeedback('danger', errMsg);
+              refreshData();
+              return;
+            }
+            showFeedback('ok', r.body.notice || '已更新排程時間。');
+            refreshData();
+          }).catch(function () {
+            btnSaveTime.disabled = false;
+            showFeedback('danger', '網路連線異常，請稍後再試。');
+          });
+        });
+      }
+
       var btnCancel = document.createElement('button');
       btnCancel.type = 'button';
       btnCancel.className = 'btn btn-secondary btn-sm';
@@ -707,7 +911,16 @@
       actions.appendChild(btnRetry);
     }
 
+    var isLockedCard = LOCKED_STATUSES.indexOf(p.status) !== -1;
+    var btnInspect = document.createElement('button');
+    btnInspect.type = 'button';
+    btnInspect.className = 'btn btn-secondary btn-sm';
+    btnInspect.textContent = (isLockedCard || !BOOT.user.can_write) ? '檢視內容' : '載入編輯';
+    btnInspect.addEventListener('click', function () { loadPostIntoEditor(p); });
+    actions.appendChild(btnInspect);
+
     if (actions.childNodes.length) card.appendChild(actions);
+    if (reschedulePanel) card.appendChild(reschedulePanel);
     return card;
   }
 
