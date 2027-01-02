@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -95,6 +96,93 @@ class FakeMetaClient(sd.MetaGraphClient):
             raise err
         self.next_id += 1
         return f"ig_{self.next_id}"
+
+    def get_fb_post_permalink(self, page_id, post_id):
+        self.calls.append(("get_fb_post_permalink", page_id, post_id))
+        return f"https://www.facebook.com/{page_id}/posts/{post_id}"
+
+    def get_ig_media_permalink(self, media_id):
+        self.calls.append(("get_ig_media_permalink", media_id))
+        return f"https://www.instagram.com/p/{media_id}/" if media_id else ""
+
+
+class FakeThreadsClient(sd.ThreadsGraphClient):
+    def __init__(self):
+        super().__init__("THAAFAKE_THREADS_SECRET_TOKEN_1234567890")
+        self.calls = []
+        self.recent_threads = []
+        self.container_statuses = {}
+        self.fail_next_publish = None
+        self.next_id = 500
+
+    def get_recent_threads(self, threads_user_id):
+        self.calls.append(("get_recent_threads", threads_user_id))
+        return list(self.recent_threads)
+
+    def create_threads_container(self, threads_user_id, text, image_url=""):
+        self.calls.append(("create_threads_container", threads_user_id, text, image_url))
+        self.next_id += 1
+        return f"th_cnt_{self.next_id}"
+
+    def get_threads_container_status(self, container_id):
+        self.calls.append(("get_threads_container_status", container_id))
+        return self.container_statuses.get(container_id, "FINISHED")
+
+    def publish_threads_container(self, threads_user_id, container_id):
+        self.calls.append(("publish_threads_container", threads_user_id, container_id))
+        if self.fail_next_publish:
+            err = self.fail_next_publish
+            self.fail_next_publish = None
+            raise err
+        self.next_id += 1
+        return f"th_{self.next_id}"
+
+    def get_threads_permalink(self, media_id):
+        self.calls.append(("get_threads_permalink", media_id))
+        return f"https://www.threads.net/@example_org/post/{media_id}" if media_id else ""
+
+
+class FakeTelegramClient(sd.TelegramBotClient):
+    def __init__(self):
+        super().__init__("123456789:AAFAKE_TELEGRAM_BOT_SECRET_TOKEN_123456")
+        self.calls = []
+        self.fail_next = None
+        self.next_id = 700
+
+    def publish_telegram(self, chat_id, text, image_url="", public_username=""):
+        self.calls.append(("publish_telegram", chat_id, text, image_url, public_username))
+        if self.fail_next:
+            err = self.fail_next
+            self.fail_next = None
+            raise err
+        self.next_id += 1
+        mid = str(self.next_id)
+        uname = (public_username or "").lstrip("@") or (str(chat_id).lstrip("@") if str(chat_id).startswith("@") else "")
+        if uname:
+            return mid, f"https://t.me/{uname}/{mid}"
+        if str(chat_id).startswith("-100"):
+            return mid, f"https://t.me/c/{str(chat_id)[4:]}/{mid}"
+        return mid, ""
+
+
+class FakeDiscordClient(sd.DiscordWebhookClient):
+    def __init__(self):
+        super().__init__("https://discord.com/api/webhooks/111222333444/FAKE_DISCORD_WEBHOOK_SECRET_TOKEN")
+        self.calls = []
+        self.fail_next = None
+        self.next_id = 900
+
+    def publish_discord(self, text, image_url="", guild_id="", channel_id=""):
+        self.calls.append(("publish_discord", text, image_url, guild_id, channel_id))
+        if self.fail_next:
+            err = self.fail_next
+            self.fail_next = None
+            raise err
+        self.next_id += 1
+        mid = str(self.next_id)
+        cid = channel_id or "888888"
+        url = f"https://discord.com/channels/{guild_id}/{cid}/{mid}" if guild_id else ""
+        return mid, url
 
 
 CHANNELS = {
@@ -1106,6 +1194,222 @@ class TestSocialDispatch(unittest.TestCase):
         self.assertNotEqual(r_corrupt.returncode, 0, "Corrupt SQLite file must fail backup")
         if corrupt_bak.is_dir():
             self.assertEqual(list(corrupt_bak.glob("*.tmp")), [], "trap must remove leftover .tmp file on failure")
+
+    def test_five_platforms_dispatch_and_url_readback(self):
+        """All 5 platforms (FB/IG/Threads/Telegram/Discord) publish after approval and persist remote_post_url."""
+        channels = {
+            "main": {
+                "key": "main",
+                "name": "Main Org",
+                "fb_page_id": "10001",
+                "fb_enabled": True,
+                "ig_enabled": True,
+                "ig_business_id": "20001",
+                "threads_enabled": True,
+                "threads_user_id": "30001",
+                "telegram_enabled": True,
+                "telegram_chat_id": "@example_org",
+                "telegram_public_username": "example_org",
+                "discord_enabled": True,
+                "discord_guild_id": "7770001",
+                "discord_channel_id": "8880002",
+            }
+        }
+        pid = self._insert_post(
+            "Five-platform sync",
+            "五家同步測試內文",
+            "2027-01-03T10:00:00+08:00",
+            [
+                ("main", "fb"),
+                ("main", "ig"),
+                ("main", "threads"),
+                ("main", "telegram"),
+                ("main", "discord"),
+            ],
+            link_url="https://example.org/news/1",
+            image_url="https://media.example.org/social/20270103-abcdef123456.jpg",
+        )
+        meta = FakeMetaClient()
+        th = FakeThreadsClient()
+        tg = FakeTelegramClient()
+        dc = FakeDiscordClient()
+        now = datetime.datetime(2027, 1, 3, 10, 5, tzinfo=TW)
+
+        res = sd.run_dispatch(
+            self.db_path,
+            channels,
+            meta,
+            now,
+            unpublished_test_mode=True,
+            threads_client=th,
+            telegram_client=tg,
+            discord_client=dc,
+            sleep_fn=lambda _: None,
+        )
+        self.assertFalse(res["fatal_error"])
+        self.assertEqual(len(res["results"]), 5)
+        self.assertTrue(all(r["status"] == "published" for r in res["results"]))
+
+        conn = sd.open_db(self.db_path)
+        try:
+            rows = {
+                r["platform"]: dict(r)
+                for r in conn.execute("SELECT * FROM social_post_targets WHERE post_id = ?", (pid,)).fetchall()
+            }
+            self.assertTrue(rows["fb"]["remote_post_url"].startswith("https://www.facebook.com/10001/posts/"))
+            self.assertTrue(rows["ig"]["remote_post_url"].startswith("https://www.instagram.com/p/"))
+            self.assertTrue(rows["threads"]["remote_post_url"].startswith("https://www.threads.net/@example_org/post/"))
+            self.assertTrue(rows["telegram"]["remote_post_url"].startswith("https://t.me/example_org/"))
+            self.assertTrue(rows["discord"]["remote_post_url"].startswith("https://discord.com/channels/7770001/8880002/"))
+
+            post_status = conn.execute("SELECT status FROM social_posts WHERE id = ?", (pid,)).fetchone()[0]
+            self.assertEqual(post_status, "published")
+            audits = [r[0] for r in conn.execute("SELECT note FROM social_audit_logs WHERE post_id = ?", (pid,)).fetchall()]
+            self.assertTrue(any("https://t.me/example_org/" in n for n in audits))
+            self.assertTrue(any("https://discord.com/channels/7770001/8880002/" in n for n in audits))
+        finally:
+            conn.close()
+
+    def test_threads_tg_discord_guards_secret_masking_and_bearer_auth(self):
+        """Verify Threads Bearer header, secret masking for Discord/Telegram/Threads, and rate-limit/auth errors."""
+        th = sd.ThreadsGraphClient("THAASECRET_TOKEN_ABCDEF1234567890")
+        req = th._build_request("GET", "30001/threads", {"fields": "id"})
+        self.assertEqual(req.get_header("Authorization"), "Bearer THAASECRET_TOKEN_ABCDEF1234567890")
+        self.assertNotIn("THAASECRET", req.full_url)
+
+        # Secret masking for all new platforms
+        raw_err = (
+            "Failed POST https://discord.com/api/webhooks/1234567890/AbCdEfGhIjKlMnOpQrStUvWxYz123456 "
+            "and https://api.telegram.org/bot987654321:AAHfakeTelegramSecretToken12345678/sendMessage "
+            "with THAA1234567890abcdefghij123456"
+        )
+        masked = sd.mask_secrets(raw_err)
+        self.assertNotIn("AbCdEfGhIjKlMnOpQrStUvWxYz123456", masked)
+        self.assertNotIn("AAHfakeTelegramSecretToken", masked)
+        self.assertNotIn("THAA1234567890", masked)
+        self.assertIn("***REDACTED***", masked)
+
+        # Telegram 429 rate-limit backoff does not consume retry attempt; Discord 404 is fatal auth abort
+        channels = {
+            "main": {
+                "key": "main",
+                "name": "Main Org",
+                "fb_page_id": "10001",
+                "fb_enabled": True,
+                "ig_enabled": False,
+                "telegram_enabled": True,
+                "telegram_chat_id": "@example_org",
+                "discord_enabled": True,
+                "discord_guild_id": "7770001",
+                "discord_channel_id": "8880002",
+            }
+        }
+        pid = self._insert_post(
+            "TG 429 and Discord 404",
+            "限流與失敗防護測試",
+            "2027-01-03T11:00:00+08:00",
+            [("main", "telegram"), ("main", "discord")],
+        )
+        tg = FakeTelegramClient()
+        tg.fail_next = sd.MetaGraphError("429", "Too Many Requests")
+        dc = FakeDiscordClient()
+        dc.fail_next = sd.MetaGraphError("DISCORD_WEBHOOK_NOT_FOUND", "Unknown Webhook")
+        now = datetime.datetime(2027, 1, 3, 11, 5, tzinfo=TW)
+
+        res = sd.run_dispatch(self.db_path, channels, FakeMetaClient(), now, telegram_client=tg, discord_client=dc)
+        self.assertTrue(res["fatal_error"])
+        by_plat = {r["target_id"]: r for r in res["results"]}
+        self.assertTrue(any(r.get("rate_limited") for r in by_plat.values()))
+        self.assertTrue(any(r.get("fatal_auth") for r in by_plat.values()))
+
+    def test_legacy_v051_schema_auto_migrates_preserving_rows(self):
+        """Opening a v0.5.1 DB (fb/ig only, no remote_post_url) auto-migrates cleanly without data loss."""
+        legacy_db = pathlib.Path(self._tmp.name) / "legacy_v051.sqlite"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.executescript(
+            """
+            CREATE TABLE social_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL,
+                ig_body_override TEXT NOT NULL DEFAULT '', link_url TEXT NOT NULL DEFAULT '',
+                image_object_key TEXT NOT NULL DEFAULT '', image_public_url TEXT NOT NULL DEFAULT '',
+                is_routine INTEGER NOT NULL DEFAULT 0, routine_category TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL, scheduled_at TEXT NOT NULL, created_by TEXT NOT NULL,
+                updated_by TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT '',
+                approved_by TEXT NOT NULL DEFAULT '', approved_at TEXT NOT NULL DEFAULT '',
+                approval_type TEXT NOT NULL DEFAULT '', rejected_reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE social_post_targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
+                channel_key TEXT NOT NULL,
+                platform TEXT NOT NULL CHECK (platform IN ('fb', 'ig')),
+                target_status TEXT NOT NULL CHECK (target_status IN ('pending', 'dispatching', 'published', 'failed', 'cancelled')),
+                idempotency_key TEXT NOT NULL UNIQUE,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                remote_container_id TEXT NOT NULL DEFAULT '',
+                remote_post_id TEXT NOT NULL DEFAULT '',
+                error_code TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                published_at TEXT NOT NULL DEFAULT '',
+                last_attempt_at TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO social_posts (title, body, status, scheduled_at, created_by, updated_by, created_at, updated_at)
+            VALUES ('Legacy Post', 'Body', 'published', '2026-12-31T10:00:00+08:00', 'a@example.org', 'a@example.org', '2026-12-30T10:00:00+08:00', '2026-12-30T10:00:00+08:00');
+            INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key, remote_post_id)
+            VALUES (1, 'main', 'fb', 'published', 'post_1_main_fb', 'fb_old_1');
+            """
+        )
+        conn.close()
+
+        migrated = sd.open_db(legacy_db)
+        try:
+            old_row = migrated.execute("SELECT remote_post_id, remote_post_url FROM social_post_targets WHERE id = 1").fetchone()
+            self.assertEqual(old_row["remote_post_id"], "fb_old_1")
+            self.assertEqual(old_row["remote_post_url"], "")
+            # Now threads/telegram/discord inserts must succeed
+            migrated.execute(
+                "INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key, remote_post_url) "
+                "VALUES (1, 'main', 'threads', 'published', 'post_1_main_threads', 'https://www.threads.net/@ex/post/1')"
+            )
+            migrated.execute(
+                "INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key) "
+                "VALUES (1, 'main', 'telegram', 'pending', 'post_1_main_telegram')"
+            )
+            migrated.execute(
+                "INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key) "
+                "VALUES (1, 'main', 'discord', 'pending', 'post_1_main_discord')"
+            )
+        finally:
+            migrated.close()
+
+    def test_check_token_expiries_thresholds_and_never_expires(self):
+        """Verify 14d/7d/3d/expired alerting thresholds and safe non-secret output."""
+        meta_file = pathlib.Path(self._tmp.name) / "token_meta.json"
+        meta_file.write_text(
+            json.dumps(
+                {
+                    "tokens": [
+                        {"platform": "fb", "label": "System User", "expires_at": None},
+                        {"platform": "threads", "label": "Threads 60d", "expires_at": "2027-01-09T12:00:00+08:00"},
+                        {"platform": "linkedin", "label": "LinkedIn Org", "expires_at": "2027-01-05T12:00:00+08:00"},
+                        {"platform": "telegram", "label": "TG Bot", "expires_at": "2027-02-20T12:00:00+08:00"},
+                        {"platform": "old", "label": "Expired Token", "expires_at": "2027-01-02T12:00:00+08:00"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        now = datetime.datetime(2027, 1, 3, 12, 0, tzinfo=TW)
+        rep = sd.check_token_expiries(meta_file, now)
+        self.assertFalse(rep["ok"])
+        statuses = {t["platform"]: t["status"] for t in rep["tokens"]}
+        self.assertEqual(statuses["fb"], "never_expires")
+        self.assertEqual(statuses["threads"], "warning")
+        self.assertEqual(statuses["linkedin"], "critical")
+        self.assertEqual(statuses["telegram"], "ok")
+        self.assertEqual(statuses["old"], "expired")
+        self.assertEqual(len(rep["alerts"]), 3)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,18 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.6.0] - 2027-01-03 —— 五家社群 API 自動發文、貼文網址回讀與權杖到期檢核
+
+- **資料庫與自動升級（`db/schema.sql`、`lib/store.php`、`tools/social_dispatch.py`）**：將 `social_post_targets.platform` 擴充為五家平台（`fb`、`ig`、`threads`、`telegram`、`discord`），並新增 `remote_post_url` 欄位保存發布後回讀之公開貼文網址；PHP 與 Python 端皆內建冪等自動升級，既有 v0.5.1 SQLite 資料庫免人工轉檔且完整保留歷史資料。
+- **五家直接發布與網址回讀引擎（`tools/social_dispatch.py`）**：
+  - **Facebook／Instagram**：補齊發布後自動回讀 `permalink_url`／`permalink` 存入 `remote_post_url`（軟失敗不影響已發布狀態）。
+  - **Threads**：新增 `ThreadsGraphClient`（`Authorization: Bearer` 驗證、兩階段 container 建立與輪詢、5 分鐘重試防重複、回讀 `permalink`、500 字與不重複連結 ≤ 5 個驗證）。
+  - **Telegram**：新增 `TelegramBotClient`（`sendPhoto` 圖說上限 1,024 字／`sendMessage` 上限 4,096 字，依回傳 `message_id` 與頻道資訊回讀公開網址 `https://t.me/<channel>/<id>`）。
+  - **Discord**：新增 `DiscordWebhookClient`（`?wait=true` 支援文字 ≤ 2,000 字與附圖上傳、`GET /messages/{id}` 回讀驗證並組成 `https://discord.com/channels/<guild>/<channel>/<id>`）。
+- **權杖安全防護與到期檢核（`tools/social_dispatch.py`、`.env.example`）**：所有新平台權杖僅由背景排程從 `chmod 600` 檔案讀取（`THREADS_ACCESS_TOKEN_FILE`、`TELEGRAM_BOT_TOKEN_FILE`、`DISCORD_WEBHOOK_URL_FILE`），Web PHP 不可讀取；強化 `mask_secrets()` 遮罩 Discord Webhook URL、Telegram Bot Token 與 Threads `THAA...` 權杖；新增 `--check-tokens` 唯讀到期檢核（14／7／3 天與已過期告警，絕不印出密鑰）。
+- **介面與設定擴充（`lib/config.php`、`config/channels.example.json`、`public/index.php`、`public/assets/app.js`、`lib/warroom.php`）**：向下相容 `schema_version = 1`；依頻道啟用狀態顯示 Threads／Telegram／Discord 勾選核取方塊，於已發布貼文卡片安全呈現 `https://` 貼文網址連結（`noopener noreferrer`），社群總覽同步對接五家平台即時統計與最新發布連結。
+- **自動化測試補強**：`tests/test_dispatch.py`、`tests/test_schema.py`、`tests/test_store.php` 全面補齊五家模擬發文與網址回讀、v0.5.1 舊庫遷移、Threads／Telegram／Discord 長度與連結上限、密鑰遮罩與權杖到期檢核測試（全採 Mock，絕不觸及真實帳號）。
+
 ## [0.5.1] - 2027-01-03 —— 合併社群總覽與待核可／改時間防呆功能
 
 - 合併 `feat/social-warroom-overview`（`076b0268`，v0.5.0 社群總覽頁面、唯讀快照讀取器與 `GET api.php?action=warroom`）與 `main`（`82983854`，v0.4.1～v0.4.3 待核可分區置頂、通知連結自動定位高亮、已核可排程行內改時間、失敗原因明細、與核可時過去時間防呆）。

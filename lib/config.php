@@ -262,6 +262,11 @@ function social_validate_channels_config(array $raw): array
         if (!is_bool($ch['fb_enabled'] ?? null) || !is_bool($ch['ig_enabled'] ?? null)) {
             throw new RuntimeException("channels.json channel '{$key}' must define boolean fb_enabled and ig_enabled");
         }
+        foreach (['threads_enabled', 'telegram_enabled', 'discord_enabled'] as $optBool) {
+            if (array_key_exists($optBool, $ch) && !is_bool($ch[$optBool])) {
+                throw new RuntimeException("channels.json channel '{$key}' {$optBool} must be boolean when provided");
+            }
+        }
         $entry = [
             'key' => $key,
             'name' => $name,
@@ -270,6 +275,16 @@ function social_validate_channels_config(array $raw): array
             'ig_enabled' => $ch['ig_enabled'],
             'ig_business_id' => trim((string) ($ch['ig_business_id'] ?? '')),
             'ig_username' => trim((string) ($ch['ig_username'] ?? '')),
+            'threads_enabled' => (bool) ($ch['threads_enabled'] ?? false),
+            'threads_user_id' => trim((string) ($ch['threads_user_id'] ?? '')),
+            'threads_username' => trim((string) ($ch['threads_username'] ?? '')),
+            'telegram_enabled' => (bool) ($ch['telegram_enabled'] ?? false),
+            'telegram_chat_id' => trim((string) ($ch['telegram_chat_id'] ?? '')),
+            'telegram_public_username' => ltrim(trim((string) ($ch['telegram_public_username'] ?? '')), '@'),
+            'discord_enabled' => (bool) ($ch['discord_enabled'] ?? false),
+            'discord_guild_id' => trim((string) ($ch['discord_guild_id'] ?? '')),
+            'discord_channel_id' => trim((string) ($ch['discord_channel_id'] ?? '')),
+            'discord_channel_name' => trim((string) ($ch['discord_channel_name'] ?? '')),
             'note' => trim((string) ($ch['note'] ?? '')),
         ];
         $channels[] = $entry;

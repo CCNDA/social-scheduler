@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS social_post_targets (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     post_id             INTEGER NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
     channel_key         TEXT    NOT NULL,
-    platform            TEXT    NOT NULL CHECK (platform IN ('fb', 'ig')),
+    platform            TEXT    NOT NULL CHECK (platform IN ('fb', 'ig', 'threads', 'telegram', 'discord')),
     target_status       TEXT    NOT NULL CHECK (target_status IN (
                             'pending',
                             'dispatching',
@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS social_post_targets (
     attempt_count       INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
     remote_container_id TEXT    NOT NULL DEFAULT '',
     remote_post_id      TEXT    NOT NULL DEFAULT '',
+    remote_post_url     TEXT    NOT NULL DEFAULT '',
     error_code          TEXT    NOT NULL DEFAULT '',
     error_message       TEXT    NOT NULL DEFAULT '',
     published_at        TEXT    NOT NULL DEFAULT '',
