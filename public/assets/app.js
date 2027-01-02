@@ -110,7 +110,12 @@
   }
   function hasIgSelected() { return selectedTargets().some(function (v) { return v.endsWith(':ig'); }); }
   function isRoutineSelected() { var r = document.querySelector('input[name="is_routine"]:checked'); return r ? r.value === '1' : true; }
-  function formatTargetLabel(chKey, platform) { var ch = CHANNELS_BY_KEY[chKey]; return (ch ? ch.name : chKey) + ' ' + String(platform || '').toUpperCase(); }
+  function formatTargetLabel(chKey, platform) {
+    var ch = CHANNELS_BY_KEY[chKey];
+    var pKey = String(platform || '').toLowerCase();
+    var pLbl = WARROOM_PLATFORM_LABELS[pKey] || pKey.toUpperCase();
+    return (ch ? ch.name : chKey) + ' ' + pLbl;
+  }
   function formatScheduledShort(iso) { return (!iso || iso.length < 16) ? (iso || '') : (iso.slice(0, 10) + ' ' + iso.slice(11, 16)); }
   function createStatusBadge(status) { var s = document.createElement('span'); s.className = 'badge st-' + status; s.textContent = STATUS_LABELS[status] || status; return s; }
   function isSafeHttpUrl(url) {
@@ -1116,6 +1121,30 @@
       img.loading = 'lazy';
       imgWrap.appendChild(img);
       card.appendChild(imgWrap);
+    }
+
+    var publishedUrlTargets = (p.targets || []).filter(function (t) {
+      return t.target_status === 'published' && isSafeHttpUrl(t.remote_post_url);
+    });
+    if (publishedUrlTargets.length) {
+      var pubLinksBox = document.createElement('div');
+      pubLinksBox.className = 'approval-link';
+      var pubLbl = document.createElement('span');
+      pubLbl.className = 'approval-extra-lbl';
+      pubLbl.textContent = '已發布貼文網址：';
+      pubLinksBox.appendChild(pubLbl);
+      publishedUrlTargets.forEach(function (t, idx) {
+        if (idx > 0) {
+          pubLinksBox.appendChild(document.createTextNode(' ・ '));
+        }
+        var pa = document.createElement('a');
+        pa.href = String(t.remote_post_url).trim();
+        pa.target = '_blank';
+        pa.rel = 'noopener noreferrer';
+        pa.textContent = formatTargetLabel(t.channel_key, t.platform);
+        pubLinksBox.appendChild(pa);
+      });
+      card.appendChild(pubLinksBox);
     }
 
     if (p.status === 'failed' || p.status === 'partial_failed') {

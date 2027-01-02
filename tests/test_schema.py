@@ -69,6 +69,34 @@ def test_schema_and_immutability():
                 dup_blocked = True
             assert dup_blocked, "Duplicate idempotency_key must raise IntegrityError"
 
+            # 2b. Verify all 5 API platforms and remote_post_url are supported, while unsupported platforms are rejected
+            for plat, url in (
+                ("threads", "https://www.threads.net/@example/post/1"),
+                ("telegram", "https://t.me/example/1"),
+                ("discord", "https://discord.com/channels/1/2/3"),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO social_post_targets (
+                        post_id, channel_key, platform, target_status, idempotency_key, remote_post_url
+                    ) VALUES (?, 'main', ?, 'pending', ?, ?)
+                    """,
+                    (post_id, plat, f"post_{post_id}_main_{plat}", url),
+                )
+            bad_plat_blocked = False
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO social_post_targets (
+                        post_id, channel_key, platform, target_status, idempotency_key
+                    ) VALUES (?, 'main', 'unknown_net', 'pending', ?)
+                    """,
+                    (post_id, f"post_{post_id}_main_unknown"),
+                )
+            except sqlite3.IntegrityError:
+                bad_plat_blocked = True
+            assert bad_plat_blocked, "Unsupported platform must raise IntegrityError"
+
             # 3. Verify scheduled_remote is NOT allowed in Phase 1 single-path dispatch
             remote_blocked = False
             try:

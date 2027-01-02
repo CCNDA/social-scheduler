@@ -401,7 +401,36 @@ function social_warroom_query_platform_live(PDO $pdo): array
                 'pending_approval_count' => (int) ($row['pending_cnt'] ?? 0),
                 'failed_count' => (int) ($row['failed_cnt'] ?? 0),
                 'last_published_at' => $lastPub,
+                'last_published_url' => null,
             ];
+        }
+    }
+
+    // Populate last_published_url from the most recent published target row (when remote_post_url exists)
+    $cols = [];
+    $pragma = $pdo->query('PRAGMA table_info(social_post_targets)');
+    if ($pragma !== false) {
+        foreach ($pragma->fetchAll() as $col) {
+            $cols[(string) ($col['name'] ?? '')] = true;
+        }
+    }
+    if (isset($cols['remote_post_url'])) {
+        $stmtUrls = $pdo->query(
+            "SELECT channel_key, platform, remote_post_url
+             FROM social_post_targets
+             WHERE target_status = 'published' AND published_at != '' AND TRIM(COALESCE(remote_post_url, '')) != ''
+             ORDER BY published_at DESC, id DESC"
+        );
+        if ($stmtUrls !== false) {
+            foreach ($stmtUrls->fetchAll() as $uRow) {
+                $tk = ((string) ($uRow['channel_key'] ?? '')) . ':' . ((string) ($uRow['platform'] ?? ''));
+                if (isset($byTarget[$tk]) && $byTarget[$tk]['last_published_url'] === null) {
+                    $safeUrl = social_warroom_sanitize_url($uRow['remote_post_url'] ?? null);
+                    if ($safeUrl !== null) {
+                        $byTarget[$tk]['last_published_url'] = $safeUrl;
+                    }
+                }
+            }
         }
     }
 
@@ -628,7 +657,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
             }
         }
 
-        $targetKey = ($schedKey !== null && in_array($platform, ['fb', 'ig'], true))
+        $targetKey = ($schedKey !== null && in_array($platform, ['fb', 'ig', 'threads', 'telegram', 'discord'], true))
             ? "{$schedKey}:{$platform}"
             : null;
         $isPlatformManaged = false;
@@ -637,7 +666,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
                 $isPlatformManaged = true;
             } elseif (isset($channelsByKey[$schedKey])) {
                 $cfgCh = $channelsByKey[$schedKey];
-                $enabledFlag = $platform === 'fb' ? !empty($cfgCh['fb_enabled']) : !empty($cfgCh['ig_enabled']);
+                $enabledFlag = !empty($cfgCh["{$platform}_enabled"]);
                 if ($enabledFlag) {
                     $isPlatformManaged = true;
                 }
@@ -647,6 +676,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
         $platformScheduled = $isPlatformManaged ? (int) ($liveByTarget[$targetKey]['scheduled_count'] ?? 0) : null;
         $platformPending = $isPlatformManaged ? (int) ($liveByTarget[$targetKey]['pending_approval_count'] ?? 0) : null;
         $platformLastPub = $isPlatformManaged ? ($liveByTarget[$targetKey]['last_published_at'] ?? null) : null;
+        $platformLastUrl = $isPlatformManaged ? social_warroom_sanitize_url($liveByTarget[$targetKey]['last_published_url'] ?? null) : null;
 
         $snapScheduled = $snap !== null ? social_warroom_parse_non_negative_int($snap['scheduled_count'] ?? null) : null;
         $snapPending = $snap !== null ? social_warroom_parse_non_negative_int($snap['pending_approval_count'] ?? null) : null;
@@ -680,7 +710,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
         if ($snapLastPostDt !== null && $platLastPostDt !== null) {
             if ($platLastPostDt->getTimestamp() > $snapLastPostDt->getTimestamp()) {
                 $lastPostAt = $platLastPostDt->format(DateTimeInterface::ATOM);
-                $lastPostUrl = null;
+                $lastPostUrl = $platformLastUrl;
             } else {
                 $lastPostAt = $snapLastPostDt->format(DateTimeInterface::ATOM);
                 $lastPostUrl = $snapLastPostUrl;
@@ -690,7 +720,7 @@ function social_warroom_build_payload(array $config, array $live, ?DateTimeImmut
             $lastPostUrl = $snapLastPostUrl;
         } elseif ($platLastPostDt !== null) {
             $lastPostAt = $platLastPostDt->format(DateTimeInterface::ATOM);
-            $lastPostUrl = null;
+            $lastPostUrl = $platformLastUrl;
         } else {
             $lastPostUrl = $snapLastPostUrl;
         }

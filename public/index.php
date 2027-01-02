@@ -70,6 +70,12 @@ function social_render_main_page(
             'fb_enabled' => $c['fb_enabled'],
             'ig_enabled' => $c['ig_enabled'],
             'ig_username' => $c['ig_username'],
+            'threads_enabled' => !empty($c['threads_enabled']),
+            'threads_username' => (string) ($c['threads_username'] ?? ''),
+            'telegram_enabled' => !empty($c['telegram_enabled']),
+            'telegram_public_username' => (string) ($c['telegram_public_username'] ?? ''),
+            'discord_enabled' => !empty($c['discord_enabled']),
+            'discord_channel_name' => (string) ($c['discord_channel_name'] ?? ''),
             'note' => $c['note'],
         ], $channels),
         'routineCategories' => $roles['routine_categories'],
@@ -199,6 +205,15 @@ function social_render_main_page(
                 if ($ch['ig_enabled'] && $ch['ig_username'] !== '') {
                     $metaParts[] = 'IG：@' . ltrim((string) $ch['ig_username'], '@');
                 }
+                if (!empty($ch['threads_enabled']) && !empty($ch['threads_username'])) {
+                    $metaParts[] = 'Threads：@' . ltrim((string) $ch['threads_username'], '@');
+                }
+                if (!empty($ch['telegram_enabled']) && !empty($ch['telegram_public_username'])) {
+                    $metaParts[] = 'Telegram：@' . ltrim((string) $ch['telegram_public_username'], '@');
+                }
+                if (!empty($ch['discord_enabled']) && !empty($ch['discord_channel_name'])) {
+                    $metaParts[] = 'Discord：#' . ltrim((string) $ch['discord_channel_name'], '#');
+                }
                 if ($ch['note'] !== '') {
                     $metaParts[] = (string) $ch['note'];
                 }
@@ -225,6 +240,21 @@ function social_render_main_page(
                     </label>
                   <?php else: ?>
                     <span class="chk-pill is-disabled" aria-disabled="true">無 IG</span>
+                  <?php endif; ?>
+                  <?php if (!empty($ch['threads_enabled'])): ?>
+                    <label class="chk-pill">
+                      <input type="checkbox" name="target" value="<?= h((string) $ch['key']) ?>:threads"> Threads
+                    </label>
+                  <?php endif; ?>
+                  <?php if (!empty($ch['telegram_enabled'])): ?>
+                    <label class="chk-pill">
+                      <input type="checkbox" name="target" value="<?= h((string) $ch['key']) ?>:telegram"> Telegram
+                    </label>
+                  <?php endif; ?>
+                  <?php if (!empty($ch['discord_enabled'])): ?>
+                    <label class="chk-pill">
+                      <input type="checkbox" name="target" value="<?= h((string) $ch['key']) ?>:discord"> Discord
+                    </label>
                   <?php endif; ?>
                 </div>
               </div>

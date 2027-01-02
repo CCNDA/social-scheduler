@@ -9,7 +9,17 @@
       "ig_enabled": true,
       "ig_business_id": "000000000000101",
       "ig_username": "example_org",
-      "note": "支援 FB 與 IG 同步排程"
+      "threads_enabled": false,
+      "threads_user_id": "",
+      "threads_username": "",
+      "telegram_enabled": false,
+      "telegram_chat_id": "",
+      "telegram_public_username": "",
+      "discord_enabled": false,
+      "discord_guild_id": "",
+      "discord_channel_id": "",
+      "discord_channel_name": "",
+      "note": "支援 FB 與 IG 同步排程，可按需啟用 Threads／Telegram／Discord"
     },
     {
       "key": "prayer",

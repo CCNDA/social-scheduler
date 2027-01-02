@@ -31,8 +31,92 @@ class SocialNotFoundException extends RuntimeException
 }
 
 const SOCIAL_LOCKED_EDIT_STATUSES = ['publishing', 'published', 'partial_failed', 'failed', 'cancelled'];
+const SOCIAL_SUPPORTED_PLATFORMS = ['fb', 'ig', 'threads', 'telegram', 'discord'];
 const SOCIAL_IG_MAX_CHARS = 2200;
+const SOCIAL_THREADS_MAX_CHARS = 500;
+const SOCIAL_THREADS_MAX_URLS = 5;
+const SOCIAL_TELEGRAM_CAPTION_MAX_CHARS = 1024;
+const SOCIAL_TELEGRAM_TEXT_MAX_CHARS = 4096;
+const SOCIAL_DISCORD_MAX_CHARS = 2000;
 const SOCIAL_TITLE_MAX_CHARS = 60;
+
+/**
+ * Idempotently migrate legacy `social_post_targets` (v0.5.1 and earlier) to add
+ * `remote_post_url` and expand the `platform` CHECK constraint to all 5 API platforms.
+ */
+function social_ensure_targets_schema(PDO $pdo): void
+{
+    $tableSql = $pdo->query("SELECT sql FROM sqlite_master WHERE type='table' AND name='social_post_targets'")->fetchColumn();
+    if (!is_string($tableSql) || $tableSql === '') {
+        return;
+    }
+
+    $cols = [];
+    $pragma = $pdo->query('PRAGMA table_info(social_post_targets)');
+    if ($pragma !== false) {
+        foreach ($pragma->fetchAll() as $col) {
+            $cols[(string) ($col['name'] ?? '')] = true;
+        }
+    }
+
+    $hasUrlCol = isset($cols['remote_post_url']);
+    $hasAllPlatforms = str_contains($tableSql, "'threads'")
+        && str_contains($tableSql, "'telegram'")
+        && str_contains($tableSql, "'discord'");
+
+    if ($hasUrlCol && $hasAllPlatforms) {
+        return;
+    }
+
+    $urlSelect = $hasUrlCol ? 'remote_post_url' : "'' AS remote_post_url";
+    $pdo->exec('PRAGMA foreign_keys = OFF;');
+    try {
+        social_tx($pdo, static function () use ($pdo, $urlSelect): void {
+            $pdo->exec(
+                "CREATE TABLE social_post_targets_new (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    post_id             INTEGER NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
+                    channel_key         TEXT    NOT NULL,
+                    platform            TEXT    NOT NULL CHECK (platform IN ('fb', 'ig', 'threads', 'telegram', 'discord')),
+                    target_status       TEXT    NOT NULL CHECK (target_status IN (
+                                            'pending',
+                                            'dispatching',
+                                            'published',
+                                            'failed',
+                                            'cancelled'
+                                        )),
+                    idempotency_key     TEXT    NOT NULL UNIQUE,
+                    attempt_count       INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+                    remote_container_id TEXT    NOT NULL DEFAULT '',
+                    remote_post_id      TEXT    NOT NULL DEFAULT '',
+                    remote_post_url     TEXT    NOT NULL DEFAULT '',
+                    error_code          TEXT    NOT NULL DEFAULT '',
+                    error_message       TEXT    NOT NULL DEFAULT '',
+                    published_at        TEXT    NOT NULL DEFAULT '',
+                    last_attempt_at     TEXT    NOT NULL DEFAULT ''
+                )"
+            );
+            $pdo->exec(
+                "INSERT INTO social_post_targets_new (
+                    id, post_id, channel_key, platform, target_status, idempotency_key,
+                    attempt_count, remote_container_id, remote_post_id, remote_post_url,
+                    error_code, error_message, published_at, last_attempt_at
+                )
+                SELECT
+                    id, post_id, channel_key, platform, target_status, idempotency_key,
+                    attempt_count, remote_container_id, remote_post_id, {$urlSelect},
+                    error_code, error_message, published_at, last_attempt_at
+                FROM social_post_targets"
+            );
+            $pdo->exec('DROP TABLE social_post_targets');
+            $pdo->exec('ALTER TABLE social_post_targets_new RENAME TO social_post_targets');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_social_post_targets_post_status ON social_post_targets (post_id, target_status)');
+            $pdo->exec('CREATE INDEX IF NOT EXISTS idx_social_post_targets_status ON social_post_targets (target_status)');
+        });
+    } finally {
+        $pdo->exec('PRAGMA foreign_keys = ON;');
+    }
+}
 
 /**
  * Open SQLite connection in WAL mode and bootstrap `db/schema.sql` if tables do not exist yet.
@@ -70,6 +154,8 @@ function social_open_db(array $config): PDO
             throw new RuntimeException("Failed to read schema file: {$schemaPath}");
         }
         $pdo->exec($sql);
+    } else {
+        social_ensure_targets_schema($pdo);
     }
 
     return $pdo;
@@ -212,6 +298,34 @@ function social_effective_ig_body(string $body, string $igOverride): string
     return $igOverride !== '' ? $igOverride : $body;
 }
 
+function social_compose_text_with_link(string $body, string $linkUrl): string
+{
+    $text = trim($body);
+    $link = trim($linkUrl);
+    if ($link !== '' && !str_contains($text, $link)) {
+        return $text !== '' ? "{$text}\n\n{$link}" : $link;
+    }
+    return $text;
+}
+
+function social_count_distinct_urls(string $text): int
+{
+    if ($text === '') {
+        return 0;
+    }
+    if (preg_match_all('#https?://[^\s<>"\'\)\]]+#i', $text, $matches) <= 0) {
+        return 0;
+    }
+    $unique = [];
+    foreach ($matches[0] as $raw) {
+        $clean = rtrim($raw, '.,;:!?。，；：！？');
+        if ($clean !== '') {
+            $unique[strtolower($clean)] = true;
+        }
+    }
+    return count($unique);
+}
+
 function social_is_valid_jpg_url(string $url): bool
 {
     if ($url === '') {
@@ -298,7 +412,7 @@ function social_validate_post_payload(array $payload, array $config): array
     $channelsByKey = $config['channels_by_key'] ?? [];
     $targets = [];
     $seen = [];
-    $hasIg = false;
+    $selectedPlatforms = [];
 
     foreach ($rawTargets as $item) {
         $chKey = '';
@@ -316,17 +430,26 @@ function social_validate_post_payload(array $payload, array $config): array
             $errors[] = "未知的粉專代碼：{$chKey}";
             continue;
         }
-        if (!in_array($platform, ['fb', 'ig'], true)) {
+        if (!in_array($platform, SOCIAL_SUPPORTED_PLATFORMS, true)) {
             $errors[] = "不支援的發布平台：{$platform}";
             continue;
         }
         $chCfg = $channelsByKey[$chKey];
-        if ($platform === 'fb' && empty($chCfg['fb_enabled'])) {
-            $errors[] = "粉專「{$chCfg['name']}」未啟用 Facebook 發布。";
-            continue;
-        }
-        if ($platform === 'ig' && empty($chCfg['ig_enabled'])) {
-            $errors[] = "粉專「{$chCfg['name']}」未綁定 Instagram，不可送出 IG 目標。";
+        $enabledField = "{$platform}_enabled";
+        if (empty($chCfg[$enabledField])) {
+            $platLabels = [
+                'fb' => 'Facebook',
+                'ig' => 'Instagram',
+                'threads' => 'Threads',
+                'telegram' => 'Telegram',
+                'discord' => 'Discord',
+            ];
+            $pLabel = $platLabels[$platform] ?? strtoupper($platform);
+            if ($platform === 'ig') {
+                $errors[] = "粉專「{$chCfg['name']}」未綁定 Instagram，不可送出 IG 目標。";
+            } else {
+                $errors[] = "粉專「{$chCfg['name']}」未啟用 {$pLabel} 發布。";
+            }
             continue;
         }
         $pairKey = "{$chKey}:{$platform}";
@@ -334,9 +457,7 @@ function social_validate_post_payload(array $payload, array $config): array
             continue;
         }
         $seen[$pairKey] = true;
-        if ($platform === 'ig') {
-            $hasIg = true;
-        }
+        $selectedPlatforms[$platform] = true;
         $targets[] = ['channel_key' => $chKey, 'platform' => $platform];
     }
 
@@ -344,7 +465,10 @@ function social_validate_post_payload(array $payload, array $config): array
         $errors[] = '請至少勾選一個粉專與發布平台。';
     }
 
-    if ($hasIg) {
+    $composedText = social_compose_text_with_link($body, $linkUrl);
+    $composedLen = mb_strlen($composedText, 'UTF-8');
+
+    if (!empty($selectedPlatforms['ig'])) {
         if ($imageUrl === '' || $imageKey === '') {
             $errors[] = '已勾選 Instagram 平台，必須先上傳一張圖片（將自動轉存為 .jpg）。';
         }
@@ -352,6 +476,30 @@ function social_validate_post_payload(array $payload, array $config): array
         $effectiveLen = mb_strlen($effectiveIg, 'UTF-8');
         if ($effectiveLen > SOCIAL_IG_MAX_CHARS) {
             $errors[] = "IG 有效文案不可超過 2,200 字（目前 {$effectiveLen} 字），請精簡文案或填寫 IG 專用文案。";
+        }
+    }
+
+    if (!empty($selectedPlatforms['threads'])) {
+        if ($composedLen > SOCIAL_THREADS_MAX_CHARS) {
+            $errors[] = "Threads 有效文案（含附加連結）不可超過 500 字（目前 {$composedLen} 字）。";
+        }
+        $distinctUrls = social_count_distinct_urls($composedText);
+        if ($distinctUrls > SOCIAL_THREADS_MAX_URLS) {
+            $errors[] = "Threads 貼文不重複連結不可超過 5 個（目前 {$distinctUrls} 個）。";
+        }
+    }
+
+    if (!empty($selectedPlatforms['telegram'])) {
+        if ($imageUrl !== '' && $composedLen > SOCIAL_TELEGRAM_CAPTION_MAX_CHARS) {
+            $errors[] = "Telegram 附圖貼文圖說（含附加連結）不可超過 1,024 字（目前 {$composedLen} 字）。";
+        } elseif ($imageUrl === '' && $composedLen > SOCIAL_TELEGRAM_TEXT_MAX_CHARS) {
+            $errors[] = "Telegram 純文字貼文不可超過 4,096 字（目前 {$composedLen} 字）。";
+        }
+    }
+
+    if (!empty($selectedPlatforms['discord'])) {
+        if ($composedLen > SOCIAL_DISCORD_MAX_CHARS) {
+            $errors[] = "Discord 貼文內容（含附加連結）不可超過 2,000 字（目前 {$composedLen} 字）。";
         }
     }
 

@@ -447,7 +447,125 @@ try {
     ]);
     assert_true($resAfterConflict['post']['id'] > 0, 'Same PDO connection remains usable after optimistic-lock rollback');
 
-    echo "OK: SQLite store, rollback, optimistic locking, server URL derivation, guardrails, and audit immutability verified\n";
+    // 12. Five-platform validation (Threads 500 chars / <=5 distinct URLs, Telegram 1024 photo caption, Discord 2000 chars)
+    $multiConfig = $config;
+    $multiConfig['channels_by_key']['main']['threads_enabled'] = true;
+    $multiConfig['channels_by_key']['main']['telegram_enabled'] = true;
+    $multiConfig['channels_by_key']['main']['discord_enabled'] = true;
+
+    $resMulti = social_create_post($pdo, $multiConfig, $editor, [
+        'title' => '五家平台同步貼文測試',
+        'body' => '五家同步內文（簡潔版）。',
+        'image_object_key' => 'social/20261208-333333333333.jpg',
+        'is_routine' => 1,
+        'routine_category' => 'reading_group',
+        'scheduled_at' => '2026-12-20 09:00',
+        'targets' => ['main:fb', 'main:ig', 'main:threads', 'main:telegram', 'main:discord'],
+    ]);
+    assert_true(count($resMulti['post']['targets']) === 5, 'Post supports all 5 API platforms when enabled');
+
+    // Threads > 5 distinct URLs blocked
+    $thUrlBlocked = false;
+    try {
+        social_create_post($pdo, $multiConfig, $editor, [
+            'title' => 'Threads 連結超限測試',
+            'body' => "https://a.example.org/1\nhttps://a.example.org/2\nhttps://a.example.org/3\nhttps://a.example.org/4\nhttps://a.example.org/5\nhttps://a.example.org/6",
+            'is_routine' => 1,
+            'routine_category' => 'reading_group',
+            'scheduled_at' => '2026-12-20 10:00',
+            'targets' => ['main:threads'],
+        ]);
+    } catch (SocialValidationException $e) {
+        $thUrlBlocked = str_contains($e->getMessage(), '不重複連結不可超過 5 個');
+    }
+    assert_true($thUrlBlocked, 'Threads with >5 distinct URLs must be rejected');
+
+    // Telegram photo caption > 1024 chars blocked
+    $tgCapBlocked = false;
+    try {
+        social_create_post($pdo, $multiConfig, $editor, [
+            'title' => 'TG 附圖圖說超限測試',
+            'body' => str_repeat('測', 1025),
+            'image_object_key' => 'social/20261208-333333333333.jpg',
+            'is_routine' => 1,
+            'routine_category' => 'reading_group',
+            'scheduled_at' => '2026-12-20 11:00',
+            'targets' => ['main:telegram'],
+        ]);
+    } catch (SocialValidationException $e) {
+        $tgCapBlocked = str_contains($e->getMessage(), '1,024 字');
+    }
+    assert_true($tgCapBlocked, 'Telegram image post caption > 1024 chars must be rejected');
+
+    // Discord > 2000 chars blocked
+    $dcLenBlocked = false;
+    try {
+        social_create_post($pdo, $multiConfig, $editor, [
+            'title' => 'Discord 超限測試',
+            'body' => str_repeat('字', 2001),
+            'is_routine' => 1,
+            'routine_category' => 'reading_group',
+            'scheduled_at' => '2026-12-20 12:00',
+            'targets' => ['main:discord'],
+        ]);
+    } catch (SocialValidationException $e) {
+        $dcLenBlocked = str_contains($e->getMessage(), '2,000 字');
+    }
+    assert_true($dcLenBlocked, 'Discord post > 2000 chars must be rejected');
+
+    // Legacy v0.5.1 DB auto-migration via social_open_db()
+    $migState = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'social_mig_' . bin2hex(random_bytes(4));
+    mkdir($migState, 0750, true);
+    try {
+        $migDbPath = $migState . DIRECTORY_SEPARATOR . 'social.sqlite';
+        $rawPdo = new PDO('sqlite:' . $migDbPath);
+        $rawPdo->exec(
+            "CREATE TABLE social_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL,
+                ig_body_override TEXT NOT NULL DEFAULT '', link_url TEXT NOT NULL DEFAULT '',
+                image_object_key TEXT NOT NULL DEFAULT '', image_public_url TEXT NOT NULL DEFAULT '',
+                is_routine INTEGER NOT NULL DEFAULT 0, routine_category TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL, scheduled_at TEXT NOT NULL, created_by TEXT NOT NULL,
+                updated_by TEXT NOT NULL, submitted_at TEXT NOT NULL DEFAULT '',
+                approved_by TEXT NOT NULL DEFAULT '', approved_at TEXT NOT NULL DEFAULT '',
+                approval_type TEXT NOT NULL DEFAULT '', rejected_reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE social_post_targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
+                channel_key TEXT NOT NULL,
+                platform TEXT NOT NULL CHECK (platform IN ('fb', 'ig')),
+                target_status TEXT NOT NULL CHECK (target_status IN ('pending', 'dispatching', 'published', 'failed', 'cancelled')),
+                idempotency_key TEXT NOT NULL UNIQUE,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                remote_container_id TEXT NOT NULL DEFAULT '',
+                remote_post_id TEXT NOT NULL DEFAULT '',
+                error_code TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                published_at TEXT NOT NULL DEFAULT '',
+                last_attempt_at TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO social_posts (title, body, status, scheduled_at, created_by, updated_by, created_at, updated_at)
+            VALUES ('舊版貼文', '舊版內文', 'published', '2026-12-31T10:00:00+08:00', 'ed@example.org', 'ed@example.org', '2026-12-30T10:00:00+08:00', '2026-12-30T10:00:00+08:00');
+            INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key, remote_post_id)
+            VALUES (1, 'main', 'fb', 'published', 'post_1_main_fb', 'fb_legacy_99');"
+        );
+        $rawPdo = null;
+
+        $migCfg = $multiConfig;
+        $migCfg['state_dir'] = $migState;
+        $migCfg['db_path'] = $migDbPath;
+        $migPdo = social_open_db($migCfg);
+        $migratedRow = $migPdo->query("SELECT remote_post_id, remote_post_url FROM social_post_targets WHERE id = 1")->fetch();
+        assert_true($migratedRow['remote_post_id'] === 'fb_legacy_99' && $migratedRow['remote_post_url'] === '', 'PHP migration preserves existing target rows and adds remote_post_url');
+        $migPdo->exec("INSERT INTO social_post_targets (post_id, channel_key, platform, target_status, idempotency_key, remote_post_url) VALUES (1, 'main', 'discord', 'published', 'post_1_main_discord', 'https://discord.com/channels/1/2/3')");
+        $migPdo = null;
+    } finally {
+        remove_tree($migState);
+    }
+
+    echo "OK: SQLite store, rollback, optimistic locking, server URL derivation, guardrails, 5-platform validation, migration, and audit immutability verified\n";
 } finally {
     $pdo = null;
     putenv('SOCIAL_STATE_DIR');
