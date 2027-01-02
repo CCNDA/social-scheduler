@@ -1,4 +1,4 @@
-/* Social Scheduler W2+W3 frontend logic — Vanilla JS, zero dependencies, DOM-safe rendering */
+/* Social Scheduler frontend logic (Warroom + W2 + W3) — Vanilla JS, zero dependencies, DOM-safe rendering */
 (function () {
   'use strict';
 
@@ -34,6 +34,26 @@
     retry: '重試發布'
   };
 
+  var WARROOM_STATUS_LABELS = {
+    ok: '正常',
+    token_expiring: '權杖將到期',
+    auth_failed: '認證失敗',
+    error: '異常',
+    unknown: '未知'
+  };
+
+  var WARROOM_PLATFORM_LABELS = {
+    fb: 'FB',
+    ig: 'IG',
+    threads: 'Threads',
+    telegram: 'TG',
+    discord: 'Discord',
+    linkedin: 'LinkedIn',
+    whatsapp: 'WhatsApp',
+    x: 'X',
+    youtube: 'YouTube'
+  };
+
   var LOCKED_STATUSES = ['publishing', 'published', 'partial_failed', 'failed', 'cancelled'];
   var CHANNELS_BY_KEY = {};
   (BOOT.channels || []).forEach(function (ch) { CHANNELS_BY_KEY[ch.key] = ch; });
@@ -41,7 +61,7 @@
   (BOOT.routineCategories || []).forEach(function (c) { CATS_BY_KEY[c.key] = c.label; });
 
   var state = {
-    tab: 'compose',
+    tab: 'warroom',
     previewMode: 'fb',
     calMode: 'week',
     weekStart: mondayOf(BOOT.today || new Date().toISOString().slice(0, 10)),
@@ -53,9 +73,11 @@
     queueFilter: 'all',
     scheduledOpen: null,
     highlightedPostId: null,
+    warroomFilter: 'all',
     editingPost: null,
     posts: Array.isArray(BOOT.posts) ? BOOT.posts : [],
-    auditLogs: Array.isArray(BOOT.auditLogs) ? BOOT.auditLogs : []
+    auditLogs: Array.isArray(BOOT.auditLogs) ? BOOT.auditLogs : [],
+    warroom: BOOT.warroom || null
   };
 
   function el(id) { return document.getElementById(id); }
@@ -91,6 +113,15 @@
   function formatTargetLabel(chKey, platform) { var ch = CHANNELS_BY_KEY[chKey]; return (ch ? ch.name : chKey) + ' ' + String(platform || '').toUpperCase(); }
   function formatScheduledShort(iso) { return (!iso || iso.length < 16) ? (iso || '') : (iso.slice(0, 10) + ' ' + iso.slice(11, 16)); }
   function createStatusBadge(status) { var s = document.createElement('span'); s.className = 'badge st-' + status; s.textContent = STATUS_LABELS[status] || status; return s; }
+  function isSafeHttpUrl(url) {
+    if (typeof url !== 'string') return false;
+    var trimmed = url.trim();
+    return /^https?:\/\/[^\s]+$/i.test(trimmed);
+  }
+  function formatCount(val, nullLabel) {
+    if (typeof val !== 'number' || !isFinite(val)) return nullLabel;
+    return val.toLocaleString('en-US');
+  }
 
   function apiPost(action, payload) {
     return fetch('api.php?action=' + encodeURIComponent(action), {
@@ -98,7 +129,442 @@
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': BOOT.csrfToken || '' },
       body: JSON.stringify(payload || {})
-    }).then(function (r) { return r.json().then(function (body) { return { ok: r.ok, body: body }; }); });
+    }).then(function (r) { return r.json().then(function (body) { return { ok: r.ok, status: r.status, body: body }; }); });
+  }
+
+  function applyWarroomFilter() {
+    var root = el('warroom-root');
+    if (!root) return;
+    var mode = state.warroomFilter || 'all';
+    root.querySelectorAll('[data-warroom-filter]').forEach(function (btn) {
+      var active = btn.getAttribute('data-warroom-filter') === mode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    var visibleTotal = 0;
+    root.querySelectorAll('.warroom-group').forEach(function (grp) {
+      var groupVisible = 0;
+      grp.querySelectorAll('.warroom-card').forEach(function (card) {
+        var g = card.getAttribute('data-group') || '';
+        var attn = card.getAttribute('data-attention') === '1';
+        var show = mode === 'all' || (mode === 'attention' ? attn : g === mode);
+        card.classList.toggle('hidden', !show);
+        if (show) { groupVisible++; visibleTotal++; }
+      });
+      grp.classList.toggle('hidden', groupVisible === 0);
+    });
+    var existingEmpty = root.querySelector('.warroom-filter-empty');
+    if (visibleTotal === 0) {
+      if (!existingEmpty) {
+        var em = document.createElement('div');
+        em.className = 'empty-state warroom-filter-empty';
+        em.textContent = mode === 'attention' ? '目前沒有帳號異常或今日缺漏的頻道。' : '目前沒有符合篩選條件的頻道。';
+        root.appendChild(em);
+      }
+    } else if (existingEmpty) {
+      existingEmpty.remove();
+    }
+  }
+
+  function renderWarroom() {
+    var root = el('warroom-root');
+    var data = state.warroom;
+    if (!root || !data) return;
+    root.textContent = '';
+
+    var snapState = String(data.snapshot_state || 'missing');
+    var staleReason = data.stale_reason || null;
+    var genAt = typeof data.generated_at === 'string' ? data.generated_at : null;
+    var sum = data.summary || {};
+    var channels = Array.isArray(data.channels) ? data.channels : [];
+
+    // Header
+    var hd = document.createElement('div');
+    hd.className = 'warroom-hd';
+    var hdLeft = document.createElement('div');
+    var h2 = document.createElement('h2');
+    h2.textContent = '九家社群與為孩子禱告總覽';
+    hdLeft.appendChild(h2);
+    var sub = document.createElement('p');
+    sub.className = 'hint warroom-sub';
+    if (snapState === 'ok' && genAt) {
+      sub.textContent = '快照更新時間：' + formatScheduledShort(genAt) + '（正常）';
+    } else if (snapState === 'stale' && genAt) {
+      sub.textContent = '快照更新時間：' + formatScheduledShort(genAt) + '（' + (staleReason === 'future' ? '時間異常' : '資料過期') + '）';
+    } else if (snapState === 'invalid') {
+      sub.textContent = '小秘快照格式異常，目前顯示預設 11 家清單與本平台即時排程統計';
+    } else {
+      sub.textContent = '尚未接入小秘快照，目前顯示本平台即時排程統計';
+    }
+    hdLeft.appendChild(sub);
+    hd.appendChild(hdLeft);
+
+    var actions = document.createElement('div');
+    actions.className = 'warroom-actions';
+    var btnRef = document.createElement('button');
+    btnRef.type = 'button';
+    btnRef.className = 'btn btn-secondary btn-sm';
+    btnRef.id = 'btn-warroom-refresh';
+    btnRef.textContent = '重新整理';
+    actions.appendChild(btnRef);
+    hd.appendChild(actions);
+    root.appendChild(hd);
+
+    // Three-state snapshot banner
+    if (snapState === 'missing' || snapState === 'invalid' || snapState === 'stale') {
+      var banner = document.createElement('div');
+      var strong = document.createElement('strong');
+      if (snapState === 'missing') {
+        banner.className = 'alert alert-info';
+        banner.setAttribute('role', 'status');
+        strong.textContent = '尚未接入小秘快照（waiting／missing）：';
+        banner.appendChild(strong);
+        banner.appendChild(document.createTextNode('目前先顯示本平台 SQLite 即時排程與待核可統計；尚未接入之外部指標標示為「—」或「未接入」，不以 0 替代。'));
+      } else if (snapState === 'invalid') {
+        banner.className = 'alert alert-danger';
+        banner.setAttribute('role', 'alert');
+        strong.textContent = '快照資料格式異常（invalid）：';
+        banner.appendChild(strong);
+        banner.appendChild(document.createTextNode('請檢查快照 JSON 格式與 schema_version（須為 social_warroom/v1）及 generated_at 時區格式。本平台排程與核可功能不受影響。'));
+      } else {
+        banner.className = 'alert alert-warn';
+        banner.setAttribute('role', 'alert');
+        if (staleReason === 'future') {
+          strong.textContent = '快照時間異常（stale）：';
+          banner.appendChild(strong);
+          banner.appendChild(document.createTextNode('快照 generated_at（' + (genAt || '') + '）超前目前時間超過 5 分鐘，請檢查快照產出端系統時鐘。'));
+        } else {
+          strong.textContent = '快照資料過期（stale）：';
+          banner.appendChild(strong);
+          banner.appendChild(document.createTextNode('快照最後更新時間（' + formatScheduledShort(genAt) + '）已超過 24 小時，以下外部指標可能非最新狀態，請小秘確認巡檢排程。'));
+        }
+      }
+      root.appendChild(banner);
+    }
+
+    // KPI grid
+    var kpiGrid = document.createElement('div');
+    kpiGrid.className = 'warroom-kpi-grid';
+    kpiGrid.setAttribute('aria-label', '社群戰情關鍵指標');
+
+    function addKpiCard(label, valText, valClass, subText) {
+      var card = document.createElement('div');
+      card.className = 'kpi-card';
+      var lbl = document.createElement('div');
+      lbl.className = 'kpi-label';
+      lbl.textContent = label;
+      var val = document.createElement('div');
+      val.className = 'kpi-value' + (valClass ? (' ' + valClass) : '');
+      val.textContent = valText;
+      var sb = document.createElement('div');
+      sb.className = 'kpi-sub';
+      sb.textContent = subText;
+      card.appendChild(lbl);
+      card.appendChild(val);
+      card.appendChild(sb);
+      kpiGrid.appendChild(card);
+    }
+
+    var assocTotal = Number(sum.association_total || 9);
+    var assocPosted = Number(sum.association_posted_today || 0);
+    var assocMissing = Number(sum.association_missing_today || 0);
+    var missingNames = Array.isArray(sum.missing_today_channels) ? sum.missing_today_channels : [];
+    if (sum.association_all_posted_today === true) {
+      addKpiCard('今日九家發齊狀態', assocPosted + '／' + assocTotal + ' 已發齊', 'kpi-ok', '協會九家今日皆已確認發文');
+    } else if (sum.association_all_posted_today === false) {
+      addKpiCard('今日九家發齊狀態', '尚缺 ' + assocMissing + ' 家', 'kpi-danger', '缺漏：' + missingNames.join('、'));
+    } else {
+      var unknownSub = '待接入每日補漏巡檢快照';
+      if (assocPosted > 0) {
+        unknownSub = '已確認 ' + assocPosted + '／' + assocTotal + '，其餘未知';
+      } else if (snapState === 'stale') {
+        unknownSub = '快照已過期，今日發文狀態未知';
+      } else if (snapState === 'ok' && sum.today_snapshot_valid === false) {
+        unknownSub = '快照為跨日前一日資料，待今日巡檢更新';
+      }
+      addKpiCard('今日九家發齊狀態', '未巡檢／未知', 'kpi-muted', unknownSub);
+    }
+
+    addKpiCard(
+      '本平台排程／待核可（即時）',
+      Number(sum.platform_scheduled_posts || 0) + ' ／ ' + Number(sum.platform_pending_approval_posts || 0),
+      '',
+      '草稿 ' + Number(sum.platform_draft_posts || 0) + ' 則・失敗 ' + Number(sum.platform_failed_posts || 0) + ' 則'
+    );
+
+    var stCounts = sum.status_counts || {};
+    var attnCount = Number(sum.attention_channels_count || 0);
+    var okCount = Number(stCounts.ok || 0);
+    var unkCount = Number(stCounts.unknown || 0);
+    var statusTitle = '帳號狀態巡檢（' + Number(sum.total_channels || channels.length) + ' 家）';
+    if (attnCount > 0) {
+      addKpiCard(statusTitle, attnCount + ' 家待處理', 'kpi-danger', '正常 ' + okCount + '・未知 ' + unkCount);
+    } else if (unkCount > 0) {
+      addKpiCard(statusTitle, '正常 ' + okCount + '・未知 ' + unkCount, 'kpi-muted', '尚未回報之帳號維持標示「未知」');
+    } else {
+      addKpiCard(statusTitle, okCount + ' 家全數正常', 'kpi-ok', '無權杖到期或認證異常');
+    }
+
+    var dmTotal = typeof sum.unread_dm_total === 'number' ? sum.unread_dm_total : null;
+    var cmTotal = typeof sum.unread_comment_total === 'number' ? sum.unread_comment_total : null;
+    var dmKnown = Number(sum.unread_dm_known_channels || 0);
+    var cmKnown = Number(sum.unread_comment_known_channels || 0);
+    addKpiCard(
+      '待回私訊／留言',
+      formatCount(dmTotal, '未接入') + ' ／ ' + formatCount(cmTotal, '未接入'),
+      (dmTotal === null && cmTotal === null) ? 'kpi-muted' : '',
+      (dmKnown === 0 && cmKnown === 0) ? 'Messenger／IG 未接入時不顯示假 0' : ('已回報家數：私訊 ' + dmKnown + '・留言 ' + cmKnown)
+    );
+    root.appendChild(kpiGrid);
+
+    // Optional weekly overall summary
+    if (typeof data.weekly_summary === 'string' && data.weekly_summary.trim() !== '') {
+      var sumBox = document.createElement('div');
+      sumBox.className = 'warroom-summary-box';
+      var sumHd = document.createElement('div');
+      sumHd.className = 'warroom-summary-hd';
+      var sumStrong = document.createElement('strong');
+      sumStrong.textContent = '本週整體觀察摘要';
+      sumHd.appendChild(sumStrong);
+      if (typeof data.week_label === 'string' && data.week_label.trim() !== '') {
+        var wl = document.createElement('span');
+        wl.className = 'badge st-scheduled';
+        wl.textContent = data.week_label;
+        sumHd.appendChild(wl);
+      }
+      var sumBody = document.createElement('p');
+      sumBody.className = 'warroom-summary-body';
+      sumBody.textContent = data.weekly_summary;
+      sumBox.appendChild(sumHd);
+      sumBox.appendChild(sumBody);
+      root.appendChild(sumBox);
+    }
+
+    // Filter chips
+    var filterBar = document.createElement('div');
+    filterBar.className = 'warroom-filter-bar';
+    filterBar.setAttribute('role', 'group');
+    filterBar.setAttribute('aria-label', '總覽頻道篩選');
+    [
+      ['all', '全部（' + channels.length + '）'],
+      ['association', '協會九家（' + assocTotal + '）'],
+      ['pray4kids', '為孩子禱告（' + Number(sum.pray4kids_total || 0) + '）'],
+      ['attention', '僅看異常或缺漏']
+    ].forEach(function (pair) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip-btn';
+      b.setAttribute('data-warroom-filter', pair[0]);
+      b.textContent = pair[1];
+      filterBar.appendChild(b);
+    });
+    root.appendChild(filterBar);
+
+    // Channel groups
+    var groups = [
+      ['association', '協會九家社群'],
+      ['pray4kids', '為孩子禱告專頁'],
+      ['other', '其他社群頻道']
+    ];
+    groups.forEach(function (gPair) {
+      var gKey = gPair[0];
+      var gLabel = gPair[1];
+      var gList = channels.filter(function (c) { return (c.group || 'other') === gKey; });
+      if (!gList.length) return;
+
+      var grp = document.createElement('div');
+      grp.className = 'warroom-group';
+      grp.setAttribute('data-warroom-group', gKey);
+
+      var gt = document.createElement('h3');
+      gt.className = 'warroom-group-title';
+      gt.textContent = gLabel + '（' + gList.length + '）';
+      grp.appendChild(gt);
+
+      var grid = document.createElement('div');
+      grid.className = 'warroom-grid';
+
+      gList.forEach(function (ch) {
+        var st = String(ch.status || 'unknown');
+        var miss = ch.missing_today;
+        var hasAttn = (st === 'token_expiring' || st === 'auth_failed' || st === 'error' || miss === true);
+
+        var card = document.createElement('article');
+        card.className = 'warroom-card' + (hasAttn ? ' is-attention' : '');
+        card.setAttribute('data-channel-id', String(ch.id || ''));
+        card.setAttribute('data-group', gKey);
+        card.setAttribute('data-attention', hasAttn ? '1' : '0');
+
+        // Card header
+        var cHd = document.createElement('div');
+        cHd.className = 'warroom-card-hd';
+        var titleWrap = document.createElement('div');
+        titleWrap.className = 'warroom-card-title-wrap';
+        var pTag = document.createElement('span');
+        pTag.className = 'warroom-plat-tag';
+        pTag.textContent = WARROOM_PLATFORM_LABELS[ch.platform] || String(ch.platform || '').toUpperCase();
+        var cName = document.createElement('h4');
+        cName.className = 'warroom-card-name';
+        cName.textContent = ch.name || ch.id || '';
+        titleWrap.appendChild(pTag);
+        titleWrap.appendChild(cName);
+        cHd.appendChild(titleWrap);
+
+        var stBadge = document.createElement('span');
+        stBadge.className = 'badge st-wr-' + st;
+        stBadge.textContent = WARROOM_STATUS_LABELS[st] || '未知';
+        cHd.appendChild(stBadge);
+        card.appendChild(cHd);
+
+        // Owner & today missing status
+        var ownerRow = document.createElement('div');
+        ownerRow.className = 'warroom-card-owner';
+        var ownerSpan = document.createElement('span');
+        ownerSpan.textContent = '負責人：' + (ch.owner || '未指定');
+        ownerRow.appendChild(ownerSpan);
+
+        var missBadge = document.createElement('span');
+        if (miss === false) {
+          missBadge.className = 'badge st-miss-no';
+          missBadge.textContent = '今日已發';
+        } else if (miss === true) {
+          missBadge.className = 'badge st-miss-yes';
+          missBadge.textContent = '今日缺漏';
+        } else {
+          missBadge.className = 'badge st-miss-unknown';
+          missBadge.textContent = '今日未巡檢';
+        }
+        ownerRow.appendChild(missBadge);
+        card.appendChild(ownerRow);
+
+        if (typeof ch.status_note === 'string' && ch.status_note.trim() !== '') {
+          var sNote = document.createElement('div');
+          sNote.className = 'warroom-status-note';
+          sNote.textContent = ch.status_note;
+          card.appendChild(sNote);
+        }
+
+        // Last post
+        var lp = document.createElement('div');
+        lp.className = 'warroom-last-post';
+        var lpLbl = document.createElement('span');
+        lpLbl.className = 'warroom-lbl';
+        lpLbl.textContent = '最近貼文：';
+        var lpTime = document.createElement('span');
+        lpTime.textContent = ch.last_post_at ? formatScheduledShort(ch.last_post_at) : '—';
+        lp.appendChild(lpLbl);
+        lp.appendChild(lpTime);
+        if (isSafeHttpUrl(ch.last_post_url)) {
+          var lpA = document.createElement('a');
+          lpA.href = ch.last_post_url.trim();
+          lpA.target = '_blank';
+          lpA.rel = 'noopener noreferrer';
+          lpA.className = 'warroom-post-link';
+          lpA.textContent = '查看貼文';
+          lp.appendChild(lpA);
+        }
+        if (typeof ch.last_post_title === 'string' && ch.last_post_title.trim() !== '') {
+          var lpT = document.createElement('div');
+          lpT.className = 'warroom-last-title';
+          lpT.textContent = ch.last_post_title;
+          lp.appendChild(lpT);
+        }
+        card.appendChild(lp);
+
+        // Metrics 2x2
+        var dl = document.createElement('dl');
+        dl.className = 'warroom-metrics';
+        function addMetric(term, ddBuilder) {
+          var m = document.createElement('div');
+          m.className = 'warroom-metric';
+          var dt = document.createElement('dt');
+          dt.textContent = term;
+          var dd = document.createElement('dd');
+          ddBuilder(dd);
+          m.appendChild(dt);
+          m.appendChild(dd);
+          dl.appendChild(m);
+        }
+
+        addMetric('排程／待核可', function (dd) {
+          dd.textContent = formatCount(ch.scheduled_count, '—') + ' ／ ' + formatCount(ch.pending_approval_count, '—');
+        });
+        addMetric('追蹤數', function (dd) {
+          dd.textContent = formatCount(ch.followers, '未接入');
+        });
+        addMetric('近 7 日互動', function (dd) {
+          if (typeof ch.engagement_7d !== 'number') {
+            dd.textContent = '未接入';
+            return;
+          }
+          dd.appendChild(document.createTextNode(ch.engagement_7d.toLocaleString('en-US')));
+          if (typeof ch.engagement_7d_delta_pct === 'number' && isFinite(ch.engagement_7d_delta_pct)) {
+            var d = ch.engagement_7d_delta_pct;
+            var dSpan = document.createElement('span');
+            dSpan.className = 'warroom-delta' + (d > 0 ? ' is-up' : (d < 0 ? ' is-down' : ''));
+            dSpan.textContent = (d > 0 ? '+' : '') + d.toFixed(1) + '%';
+            dd.appendChild(dSpan);
+          }
+        });
+        addMetric('待回私訊／留言', function (dd) {
+          var hasDm = typeof ch.unread_dm_count === 'number';
+          var hasCm = typeof ch.unread_comment_count === 'number';
+          if (!hasDm && !hasCm) {
+            dd.textContent = '未接入／未知';
+          } else {
+            dd.textContent = formatCount(ch.unread_dm_count, '未接入') + ' ／ ' + formatCount(ch.unread_comment_count, '未接入');
+          }
+        });
+        card.appendChild(dl);
+
+        // Weekly insight
+        var ins = document.createElement('div');
+        ins.className = 'warroom-insight';
+        var insLbl = document.createElement('div');
+        insLbl.className = 'warroom-insight-lbl';
+        insLbl.textContent = '每週觀察與建議';
+        var insP = document.createElement('p');
+        if (typeof ch.weekly_insight === 'string' && ch.weekly_insight.trim() !== '') {
+          insP.className = 'warroom-insight-text';
+          insP.textContent = ch.weekly_insight;
+        } else {
+          insP.className = 'warroom-insight-text is-empty';
+          insP.textContent = '待小秘每週審核更新';
+        }
+        ins.appendChild(insLbl);
+        ins.appendChild(insP);
+        card.appendChild(ins);
+
+        grid.appendChild(card);
+      });
+
+      grp.appendChild(grid);
+      root.appendChild(grp);
+    });
+
+    applyWarroomFilter();
+  }
+
+  function refreshWarroom() {
+    var btn = el('btn-warroom-refresh');
+    if (btn) btn.disabled = true;
+    return fetch('api.php?action=warroom', { method: 'GET', credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data && data.ok && data.warroom) {
+          state.warroom = data.warroom;
+          updateBadges();
+          renderWarroom();
+          showFeedback('ok', '社群總覽已更新。');
+        } else {
+          showFeedback('danger', (data && data.error) || '無法更新社群總覽。');
+        }
+      })
+      .catch(function () { showFeedback('danger', '網路連線異常，無法更新社群總覽。'); })
+      .finally(function () {
+        var b = el('btn-warroom-refresh');
+        if (b) b.disabled = false;
+      });
   }
 
   function updateComposeUI() {
@@ -183,21 +649,31 @@
   }
 
   function updateBadges() {
+    var wrCnt = el('cnt-warroom');
+    if (wrCnt && state.warroom && Array.isArray(state.warroom.channels)) {
+      wrCnt.textContent = String(state.warroom.channels.length);
+    }
     el('cnt-cal').textContent = String(state.posts.length);
     el('cnt-pending').textContent = String(state.posts.filter(function (p) { return p.status === 'pending_approval'; }).length);
   }
 
+  var TAB_NAMES = ['warroom', 'compose', 'calendar', 'approval'];
+
   function switchTab(tab) {
     state.tab = tab;
-    ['compose', 'calendar', 'approval'].forEach(function (name) {
+    TAB_NAMES.forEach(function (name) {
       var active = name === tab;
       var btn = el('tab-' + name);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-      btn.setAttribute('tabindex', active ? '0' : '-1');
-      el('view-' + name).classList.toggle('hidden', !active);
+      if (btn) {
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.setAttribute('tabindex', active ? '0' : '-1');
+      }
+      var panel = el('view-' + name);
+      if (panel) panel.classList.toggle('hidden', !active);
     });
     if (tab === 'calendar') renderCalendar();
     else if (tab === 'approval') { renderApprovalQueue(); renderAuditLogs(); }
+    else if (tab === 'warroom') applyWarroomFilter();
   }
 
   function resetFormToNew() {
@@ -1166,6 +1642,10 @@
         if (data && data.ok) {
           state.posts = Array.isArray(data.posts) ? data.posts : [];
           state.auditLogs = Array.isArray(data.audit_logs) ? data.audit_logs : [];
+          if (data.warroom) {
+            state.warroom = data.warroom;
+            renderWarroom();
+          }
           updateBadges();
           if (state.tab === 'calendar') renderCalendar();
           if (state.tab === 'approval') { renderApprovalQueue(); renderAuditLogs(); }
@@ -1232,9 +1712,9 @@
   }
 
   // Event bindings (with WAI-ARIA Tabs arrow-key navigation)
-  var TAB_NAMES = ['compose', 'calendar', 'approval'];
   TAB_NAMES.forEach(function (name, idx) {
     var tabBtn = el('tab-' + name);
+    if (!tabBtn) return;
     tabBtn.addEventListener('click', function () { switchTab(name); });
     tabBtn.addEventListener('keydown', function (ev) {
       var nextIdx = null;
@@ -1250,6 +1730,26 @@
       }
     });
   });
+
+  // Delegated click handler inside warroom view (survives client re-renders)
+  var warroomView = el('view-warroom');
+  if (warroomView) {
+    warroomView.addEventListener('click', function (ev) {
+      var target = ev.target;
+      if (!target || !target.closest) return;
+      var refBtn = target.closest('#btn-warroom-refresh');
+      if (refBtn) {
+        clearFeedback();
+        refreshWarroom();
+        return;
+      }
+      var filterBtn = target.closest('[data-warroom-filter]');
+      if (filterBtn) {
+        state.warroomFilter = filterBtn.getAttribute('data-warroom-filter') || 'all';
+        applyWarroomFilter();
+      }
+    });
+  }
 
   ['post-title', 'post-body', 'ig-body', 'post-link', 'sched-date', 'sched-time'].forEach(function (id) {
     el(id).addEventListener('input', updateComposeUI);
@@ -1334,7 +1834,7 @@
   el('audit-filter-type').addEventListener('change', function (ev) { state.auditType = ev.target.value; renderAuditLogs(); });
   el('audit-filter-cat').addEventListener('change', function (ev) { state.auditCat = ev.target.value; renderAuditLogs(); });
 
-  // Deep-link support from review notification URL: index.php?tab=approval&post_id=N
+  // Deep-link support (e.g. from review notification URL: index.php?tab=approval&post_id=N)
   var deep = APPR
     ? APPR.parseApprovalDeepLink(window.location.search)
     : (function () {
@@ -1351,8 +1851,10 @@
     if (deep.postId) {
       window.requestAnimationFrame(function () { focusApprovalPost(deep.postId); });
     }
-  } else if (deep.tab === 'calendar') {
-    switchTab('calendar');
+  } else if (deep.tab && TAB_NAMES.indexOf(deep.tab) !== -1) {
+    switchTab(deep.tab);
+  } else {
+    applyWarroomFilter();
   }
 
   updateBadges();

@@ -8,14 +8,13 @@
 
 ---
 
-## 第一階段功能範圍
+## 核心功能範圍
 
-1. **貼文編輯與手機預覽**：文案撰寫、段落空行正規化、圖片上傳（轉存 `.jpg` 至 S3／R2 相容貯體）、多粉專與 FB／IG 平台勾選、常用排程時間。
-2. **發文日曆**：週檢視與清單檢視，手機 390px 單欄無橫向捲軸。
-3. **分級核可與稽核紀錄**：支援「例行貼文由編輯自核」與「非例行貼文送核可人審核（含退回填原因）」，所有狀態異動寫入不可變稽核表。
-4. **原生 Meta Graph API 排程發布**：背景排程器直接呼叫 Meta Graph API（不依賴第三方社群排程 SaaS），具備冪等鎖、防重複發文檢查與失敗重試。
-
-> 留言／私訊統一收件匣、成效報表與建議發文時段規劃於第二階段以後。
+1. **社群總覽（Warroom Overview 首頁分頁）**：一頁檢視協會九家社群（FB、IG、Threads、TG、Discord、LinkedIn、WhatsApp、X、YouTube）與為孩子禱告 FB／IG（共 11 家）之今日發齊狀態、本平台即時排程／待核可統計、帳號健康度與負責人、追蹤數／近 7 日互動、待回私訊與留言數、以及每週觀察建議。透過無憑證唯讀快照（`SOCIAL_WARROOM_SNAPSHOT_PATH`，預設 `data/warroom_snapshot.json`）對接，具備三態防呆（`ok`／`stale`／`missing`／`invalid`），絕不報 500、絕不以 0 取代未知數據。
+2. **貼文編輯與手機預覽**：文案撰寫、段落空行正規化、圖片上傳（轉存 `.jpg` 至 S3／R2 相容貯體）、多粉專與 FB／IG 平台勾選、常用排程時間。
+3. **發文日曆**：月檢視、週檢視與清單檢視，手機 390px 單欄無橫向捲軸。
+4. **分級核可與稽核紀錄**：支援「例行貼文由編輯自核」與「非例行貼文送核可人審核（含退回填原因）」，所有狀態異動寫入不可變稽核表。
+5. **原生 Meta Graph API 排程發布**：背景排程器直接呼叫 Meta Graph API（不依賴第三方社群排程 SaaS），具備冪等鎖、防重複發文檢查與失敗重試。
 
 ---
 
@@ -35,12 +34,13 @@ cp config/roles.example.json config/local/roles.json
 | `config/site.example.json` | 組織名稱、網站標題、Logo、頁尾版權、品牌配色 CSS token（含 `schema_version`） |
 | `config/channels.example.json` | 各粉專名稱、FB Page ID、是否啟用 IG Business Account、介面備註 |
 | `config/roles.example.json` | 角色 Email 對應（`approver`／`editor`／`viewer`）、核可人顯示名稱、例行類別選項 |
-| `.env.example` | 狀態資料目錄、物件儲存（R2／S3）與背景排程器 Meta 權杖讀取路徑 |
+| `.env.example` | 狀態資料目錄、戰情室唯讀快照路徑、物件儲存（R2／S3）與背景排程器 Meta 權杖讀取路徑 |
 
 ---
 
 ## 架構與文件
 
+- **社群戰情室快照規格（`social_warroom/v1`）**：[docs/warroom_snapshot_schema_v1.md](docs/warroom_snapshot_schema_v1.md)
 - **W1 技術規格與決策地圖**：[docs/w1-spec.md](docs/w1-spec.md)
 - **W1 互動式畫面草圖**（支援離線瀏覽與主題切換預覽）：[docs/wireframe-w1.html](docs/wireframe-w1.html)
 - **版本與發版檢查**：執行 `bash tools/check.sh`（涵蓋語法、測試、設定範本驗證與 `VERSION`／`CHANGELOG.md` 一致性）。
@@ -78,6 +78,6 @@ cp config/roles.example.json config/local/roles.json
 ## 安全與版控原則
 
 - 所有正式設定與金鑰嚴禁提交至公開倉庫；CI 內建 `gitleaks` 掃描。
-- Web PHP 程序僅讀取角色與儲存上傳圖片所需的最小權限，**Meta 發文權杖僅由背景排程腳本讀取**。
+- Web PHP 程序僅讀取角色、唯讀戰情室快照與儲存上傳圖片所需的最小權限，**Meta 發文權杖僅由背景排程腳本讀取**。
 - 無使用者 Email 標頭之服務權杖（Service Token）一律視為無權核可與無權寫入。
 - 所有開發走 feature branch + Pull Request，發版須同步更新 `VERSION`、`CHANGELOG.md` 並建立 annotated tag（`vX.Y.Z`）。

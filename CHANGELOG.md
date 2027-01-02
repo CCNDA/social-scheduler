@@ -5,6 +5,20 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.5.1] - 2027-01-03 —— 合併社群總覽與待核可／改時間防呆功能
+
+- 合併 `feat/social-warroom-overview`（`076b0268`，v0.5.0 社群總覽頁面、唯讀快照讀取器與 `GET api.php?action=warroom`）與 `main`（`82983854`，v0.4.1～v0.4.3 待核可分區置頂、通知連結自動定位高亮、已核可排程行內改時間、失敗原因明細、與核可時過去時間防呆）。
+- 解決 `VERSION`、`CHANGELOG.md` 與 `public/assets/app.js` 合併衝突：同時保留待核可佇列篩選／展開／高亮狀態與社群總覽篩選狀態，整合 `?tab=approval&post_id=N` 與 `?tab=warroom|compose|calendar` 深層連結支援（`public/assets/approval.js` `VALID_TABS` 納入 `warroom`，並補齊 `apiPost` HTTP `status` 回傳讓行內改時間 400 錯誤直接顯示於面板內）。
+- 測試相容性修正：`tests/test_warroom.php` 種子貼文排程時間改用動態未來時間（相容 v0.4.3 核可時間防呆），`tests/test_approval_queue.js` 補測 `?tab=warroom` 深層連結解析。
+
+## [0.5.0] - 2026-12-26 —— Social Warroom 11-Channel Overview
+
+- Add read-only Social Warroom module (`lib/warroom.php`) loading credential-free JSON snapshots (`SOCIAL_WARROOM_SNAPSHOT_PATH`, default `data/warroom_snapshot.json`, `schema_version = "social_warroom/v1"`) and merging live SQLite `scheduled` / `pending_approval` statistics across all 11 canonical channels (9 association channels: FB, IG, Threads, Telegram, Discord, LinkedIn, WhatsApp, X, YouTube + 2 Pray4Kids channels: FB, IG).
+- Enforce strict three-state fail-safe and zero-fake-zero semantics: missing/corrupt/invalid-schema snapshots render gracefully without HTTP 500 while preserving live platform stats; `generated_at` older than 24 hours or >300 seconds in the future raises an explicit `stale` warning; `missing_today` is only adopted when snapshot state is `ok` AND `generated_at` falls on the same Taiwan calendar day (UTC+8) as now (otherwise cleared to `null`, preventing stale or cross-day snapshots from showing as posted today); missing/null metrics stay `null` (rendered as `—` / `未接入`, never coerced to `0`); `last_post_url` strictly whitelists `http://` and `https://`; unexpected/secret JSON keys are stripped by allowlist projection; all dynamic text is HTML-escaped on server and DOM-safe (`textContent`) on client.
+- Promote「社群總覽」as the default homepage tab in `public/index.php` with responsive 1440px/390px zero-overflow KPI summary cards, filter chips (`全部` / `協會九家` / `為孩子禱告` / `僅看異常或缺漏`), per-channel account status, today's posting parity (`missing_today`), followers & 7-day engagement trend, unread DM/comment counts, and weekly insights (`weekly_insight`).
+- Add read-only `GET api.php?action=warroom` endpoint (and include `warroom` in `GET api.php?action=bootstrap`) behind existing SSO Email header RBAC (403 for `service_token` / unauthorized domains, read-only for `viewer`/`editor`/`approver`).
+- Document snapshot integration contract in `docs/warroom_snapshot_schema_v1.md` and add automated test suite `tests/test_warroom.php` covering missing/corrupt/schema-mismatch/expired/future snapshots, `javascript:` URL filtering, XSS escaping, secret-key stripping, null-vs-0 preservation, SQLite+snapshot merging, 11-channel alignment, and API RBAC guards.
+
 ## [0.4.3] - 2027-01-02 —— 核可時再檢查排程時間防呆（承接 PR #9 審查附註）
 
 - 後端 `lib/store.php`：`social_approve_post()` 於寫入前再以 `social_assert_future_scheduled_at()` 檢查預定發布時間（站台時區），若早於或等於現在則拒絕核可（HTTP 400），回傳「時間已過，請改成未來的時間再核可。」並維持原狀態與資料不動，封堵「改內容＋過去時間退回草稿再送審核可」及「新建過去時間貼文送審核可／例行自核」繞道立即發布的漏洞。

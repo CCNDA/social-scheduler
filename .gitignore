@@ -13,6 +13,7 @@ config/local/*
 
 # Runtime state & databases
 state/
+data/warroom_snapshot.json
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

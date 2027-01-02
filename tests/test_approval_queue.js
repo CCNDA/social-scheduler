@@ -35,6 +35,7 @@ assert.deepStrictEqual(empty.scheduled, []);
 assert.deepStrictEqual(appr.parseApprovalDeepLink('?tab=approval&post_id=2'), { tab: 'approval', postId: 2 });
 assert.deepStrictEqual(appr.parseApprovalDeepLink('post_id=42&tab=approval'), { tab: 'approval', postId: 42 });
 assert.deepStrictEqual(appr.parseApprovalDeepLink('?tab=calendar'), { tab: 'calendar', postId: null });
+assert.deepStrictEqual(appr.parseApprovalDeepLink('?tab=warroom'), { tab: 'warroom', postId: null });
 assert.deepStrictEqual(appr.parseApprovalDeepLink('?tab=evil&post_id=0'), { tab: null, postId: null }, 'invalid tab & zero post_id rejected');
 assert.deepStrictEqual(appr.parseApprovalDeepLink('?tab=approval&post_id=-5'), { tab: 'approval', postId: null }, 'negative post_id rejected');
 assert.deepStrictEqual(appr.parseApprovalDeepLink('?tab=approval&post_id=2<script>'), { tab: 'approval', postId: null }, 'XSS-like post_id rejected');

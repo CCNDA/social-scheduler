@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
 
-  var VALID_TABS = { compose: true, calendar: true, approval: true };
+  var VALID_TABS = { warroom: true, compose: true, calendar: true, approval: true };
   var VALID_FILTERS = { all: true, pending: true, failed: true, scheduled: true };
   var TARGET_STATUS_LABELS = {
     pending: '待發布',
