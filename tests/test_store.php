@@ -254,10 +254,13 @@ try {
     assert_true($resTimeByEd['post']['approved_by'] === '', 'approved_by cleared on downgrade');
     assert_true($resTimeByEd['orphaned_image_key'] === '', 'Unchanged image preserved on downgrade');
 
-    // 7b. Approver rescheduling approved post -> past time rejected; future time stays scheduled + logs reschedule
+    // 7b. Approver rescheduling approved post -> past time rejected (and DB untouched); future time stays scheduled + logs reschedule
     $pdo->prepare(
         "UPDATE social_posts SET status='scheduled', approved_by='approver@example.org', approved_at='2026-12-08T20:10:00+08:00', approval_type='approver' WHERE id=:id"
     )->execute([':id' => $post1['id']]);
+    $beforePastUpdate = social_get_post($pdo, $post1['id']);
+    assert_true($beforePastUpdate !== null, 'Post exists before past-time update test');
+    $origAuditCountBeforePast = count($beforePastUpdate['audit_logs']);
     $updatePastBlocked = false;
     try {
         social_update_post($pdo, $config, $approver, $post1['id'], [
@@ -277,6 +280,15 @@ try {
         $updatePastBlocked = str_contains($e->getMessage(), '不可早於或等於現在');
     }
     assert_true($updatePastBlocked, 'Approver rescheduling scheduled post via social_update_post to a past time must throw SocialValidationException');
+    $afterPastUpdate = social_get_post($pdo, $post1['id']);
+    assert_true(
+        $afterPastUpdate !== null
+        && $afterPastUpdate['status'] === 'scheduled'
+        && $afterPastUpdate['scheduled_at'] === $beforePastUpdate['scheduled_at']
+        && $afterPastUpdate['updated_at'] === $beforePastUpdate['updated_at']
+        && count($afterPastUpdate['audit_logs']) === $origAuditCountBeforePast,
+        'Rejected past-time social_update_post must leave status, scheduled_at, updated_at, and audit_logs untouched'
+    );
 
     $resTimeByApp = social_update_post($pdo, $config, $approver, $post1['id'], [
         'title' => $post1['title'],

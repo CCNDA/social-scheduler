@@ -187,13 +187,23 @@ function social_parse_scheduled_at(string $input, array $config): ?string
  *
  * @param array<string, mixed> $config
  */
-function social_assert_future_scheduled_at(string $scheduledIso, array $config, ?DateTimeImmutable $now = null): void
-{
+function social_assert_future_scheduled_at(
+    string $scheduledIso,
+    array $config,
+    ?DateTimeImmutable $now = null,
+    ?string $errorMessage = null
+): void {
     $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
-    $targetDt = new DateTimeImmutable($scheduledIso);
+    $parsedIso = social_parse_scheduled_at($scheduledIso, $config);
+    if ($parsedIso === null) {
+        throw new SocialValidationException(['請提供有效的預定發布日期與時間。']);
+    }
+    $targetDt = new DateTimeImmutable($parsedIso);
     $nowDt = ($now ?? new DateTimeImmutable('now', $tz))->setTimezone($tz);
     if ($targetDt <= $nowDt) {
-        throw new SocialValidationException(['預定發布時間不可早於或等於現在，請選擇未來的日期與時間。']);
+        throw new SocialValidationException([
+            $errorMessage ?? '預定發布時間不可早於或等於現在，請選擇未來的日期與時間。',
+        ]);
     }
 }
 
@@ -961,6 +971,14 @@ function social_approve_post(PDO $pdo, array $config, array $user, int $postId, 
         if ((string) $existing['updated_at'] !== $expected) {
             throw new SocialConflictException('內容已變更，請重新整理後再審。');
         }
+
+        // 核可前再檢查一次預定發布時間，避免改內容退草稿或新建過去時間貼文送審核可後立即誤發
+        social_assert_future_scheduled_at(
+            (string) $existing['scheduled_at'],
+            $config,
+            null,
+            '時間已過，請改時間，或按立即發布。'
+        );
 
         $now = social_next_updated_at($config, (string) $existing['updated_at']);
         $upd = $pdo->prepare(

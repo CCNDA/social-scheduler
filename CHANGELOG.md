@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.4.3] - 2027-01-02 —— 核可時再檢查排程時間防呆（承接 PR #9 審查附註）
+
+- 後端 `lib/store.php`：`social_approve_post()` 於寫入前再以 `social_assert_future_scheduled_at()` 檢查預定發布時間（站台時區），若早於或等於現在則拒絕核可（HTTP 400），回傳「時間已過，請改時間，或按立即發布。」並維持原狀態與資料不動，封堵「改內容＋過去時間退回草稿再送審核可」及「新建過去時間貼文送審核可／例行自核」繞道立即發布的漏洞。
+- 前端 `public/assets/app.js`：`approval.js` 未載入時 `rescheduleModeForUser` 退回值改為 `'forbidden'`（承接大蘇 PR #9 不擋附註二）；編輯區「儲存並核可」若第二段 `approve_post` 被擋，將剛存好的草稿載回表單（同步 `post-id` 與 `updated_at`），避免改時間重送時重複建稿。
+- 測試補強：`tests/test_store.php` 補上 `social_update_post` 過去時間被擋後直接核對 `status`、`scheduled_at`、`updated_at` 與稽核筆數未變之斷言（小霏附註二）；`tests/test_w3_workflow.php` 與 `tests/test_w2_http.php` 補齊三條核可過去時間阻擋路徑（繞道退草稿重審、新建送審、例行自核與當下分鐘）與改回未來時間後核可通過的測試。
+
 ## [0.4.2] - 2026-12-26 —— UX #2：已核可排程行內調整時間、失敗原因明細與檢視編輯入口
 
 - 擴充 `public/assets/approval.js` 純前端輔助函式：`TARGET_STATUS_LABELS`、`formatTargetStatus`、`extractFailedTargets`、`splitScheduledDateTime`、`buildRescheduleValue`、`formatNowInTimeZone`、`todayInTimeZone`、`isRescheduleTimeFuture`、`rescheduleModeForUser`，並補齊 `tests/test_approval_queue.js` 單元測試與陰性對照（含非法日期／閏年／過去與當下時間／時區邊界／RBAC 降級草稿規則）。
