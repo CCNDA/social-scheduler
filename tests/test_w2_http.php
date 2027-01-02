@@ -258,6 +258,67 @@ try {
     ], ['action' => 'posts', 'week_start' => '2026-12-07', 'week_end' => '2026-12-13'], [], []);
     assert_true($resList['status'] === 200 && count($resList['body']['posts']) === 1, 'GET posts returns created draft in week range');
 
+    // 7. HTTP API reschedule_post rejects past time (400) and accepts future time (200)
+    $resApprove = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'approve_post'], [], [], json_encode([
+        'id' => $createdPost['id'],
+        'expected_updated_at' => $resEditA['body']['post']['updated_at'],
+    ]));
+    assert_true($resApprove['status'] === 200 && $resApprove['body']['post']['status'] === 'scheduled', 'Approver approves post to scheduled via API');
+    $schedPost = $resApprove['body']['post'];
+
+    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+    $pastApiTime = (new DateTimeImmutable('-30 minutes', $tz))->format('Y-m-d H:i');
+    $futureApiTime = (new DateTimeImmutable('+2 days', $tz))->format('Y-m-d') . ' 20:15';
+
+    $resPastApi = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'reschedule_post'], [], [], json_encode([
+        'id' => $schedPost['id'],
+        'scheduled_at' => $pastApiTime,
+        'expected_updated_at' => $schedPost['updated_at'],
+    ]));
+    assert_true(
+        $resPastApi['status'] === 400
+        && $resPastApi['body']['ok'] === false
+        && str_contains((string) ($resPastApi['body']['error'] ?? ''), '不可早於或等於現在'),
+        'API reschedule_post must return 400 when target time is in the past'
+    );
+
+    $resAfterPast = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'GET',
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'post', 'id' => $schedPost['id']], [], []);
+    assert_true(
+        $resAfterPast['body']['post']['scheduled_at'] === $schedPost['scheduled_at']
+        && $resAfterPast['body']['post']['updated_at'] === $schedPost['updated_at'],
+        'Past-time reschedule_post 400 must leave post untouched'
+    );
+
+    $resFutureApi = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'reschedule_post'], [], [], json_encode([
+        'id' => $schedPost['id'],
+        'scheduled_at' => $futureApiTime,
+        'expected_updated_at' => $schedPost['updated_at'],
+    ]));
+    assert_true(
+        $resFutureApi['status'] === 200
+        && $resFutureApi['body']['ok'] === true
+        && str_contains((string) $resFutureApi['body']['post']['scheduled_at'], '20:15:00'),
+        'API reschedule_post with future time returns 200 and updates scheduled_at'
+    );
+
     echo "OK: W2 HTML branding/XSS escaping and API auth/CSRF/Same-Origin/CRUD verified\n";
 } finally {
     $pdo = null;

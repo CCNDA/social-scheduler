@@ -73,6 +73,57 @@
     return d + ' ' + t;
   }
 
+  /* Format a Date as 'YYYY-MM-DD HH:MM:SS' in the target IANA timezone (default Asia/Taipei). */
+  function formatNowInTimeZone(nowDate, timeZone) {
+    var d = (nowDate instanceof Date && !Number.isNaN(nowDate.getTime())) ? nowDate : new Date();
+    var tz = String(timeZone || 'Asia/Taipei').trim() || 'Asia/Taipei';
+    var fmt;
+    try {
+      fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+      });
+    } catch (e) {
+      fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Taipei',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+      });
+    }
+    var parts = {};
+    fmt.formatToParts(d).forEach(function (part) {
+      if (part.type !== 'literal') parts[part.type] = part.value;
+    });
+    var hour = parts.hour === '24' ? '00' : (parts.hour || '00');
+    return parts.year + '-' + parts.month + '-' + parts.day + ' ' + hour + ':' + parts.minute + ':' + parts.second;
+  }
+
+  /* Return 'YYYY-MM-DD' for today in the target IANA timezone (for input[type=date].min). */
+  function todayInTimeZone(nowDate, timeZone) {
+    return formatNowInTimeZone(nowDate, timeZone).slice(0, 10);
+  }
+
+  /* Check that a 'YYYY-MM-DD HH:MM' reschedule value is strictly in the future in timeZone. */
+  function isRescheduleTimeFuture(schedVal, nowDate, timeZone) {
+    var m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})$/.exec(String(schedVal || '').trim());
+    if (!m) return false;
+    var canonical = buildRescheduleValue(m[1], m[2]);
+    if (!canonical) return false;
+    var nowStr = formatNowInTimeZone(nowDate, timeZone);
+    return (canonical + ':00') > nowStr;
+  }
+
   /* Determine whether the current user can reschedule a scheduled post:
      - 'direct': updates scheduled_at directly without reverting to draft (approver, or editor on self_routine)
      - 'downgrade': editor within own/routine scope on an approver-approved post (backend reverts to draft)
@@ -197,6 +248,9 @@
     extractFailedTargets: extractFailedTargets,
     splitScheduledDateTime: splitScheduledDateTime,
     buildRescheduleValue: buildRescheduleValue,
+    formatNowInTimeZone: formatNowInTimeZone,
+    todayInTimeZone: todayInTimeZone,
+    isRescheduleTimeFuture: isRescheduleTimeFuture,
     rescheduleModeForUser: rescheduleModeForUser,
     partitionApprovalQueue: partitionApprovalQueue,
     parseApprovalDeepLink: parseApprovalDeepLink,

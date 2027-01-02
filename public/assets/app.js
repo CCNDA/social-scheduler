@@ -770,6 +770,7 @@
         var dateInp = document.createElement('input');
         dateInp.type = 'date';
         dateInp.value = split.date;
+        dateInp.min = APPR ? APPR.todayInTimeZone(new Date(), BOOT.timezone) : (BOOT.today || '');
         dateInp.setAttribute('aria-label', '調整貼文 #' + p.id + ' 預定發布日期');
         dateField.appendChild(dateLbl);
         dateField.appendChild(dateInp);
@@ -818,6 +819,7 @@
           var isHidden = reschedulePanel.classList.contains('hidden');
           if (isHidden) {
             var cur = APPR ? APPR.splitScheduledDateTime(p.scheduled_at) : { date: '', time: '' };
+            dateInp.min = APPR ? APPR.todayInTimeZone(new Date(), BOOT.timezone) : (BOOT.today || '');
             dateInp.value = cur.date;
             timeInp.value = cur.time;
             errP.textContent = '';
@@ -839,6 +841,11 @@
             errP.classList.remove('hidden');
             return;
           }
+          if (APPR && !APPR.isRescheduleTimeFuture(schedVal, new Date(), BOOT.timezone)) {
+            errP.textContent = '預定發布時間不可早於或等於現在，請選擇未來的日期與時間。';
+            errP.classList.remove('hidden');
+            return;
+          }
           var orig = APPR ? APPR.splitScheduledDateTime(p.scheduled_at) : { date: '', time: '' };
           if (orig.date && orig.time && schedVal === (orig.date + ' ' + orig.time)) {
             errP.textContent = '排程時間未變更，請選擇新的日期或時間。';
@@ -856,6 +863,11 @@
             btnSaveTime.disabled = false;
             if (!r.ok || !r.body.ok) {
               var errMsg = (r.body && r.body.error) || '調整排程時間失敗';
+              if (r.status === 400) {
+                errP.textContent = errMsg;
+                errP.classList.remove('hidden');
+                return;
+              }
               showFeedback('danger', errMsg);
               refreshData();
               return;

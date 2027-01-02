@@ -232,6 +232,11 @@ try {
     )->execute([':id' => $post1['id']]);
 
     // 7a. Editor changing ONLY time on approver-approved post -> forced draft + edit_after_approve
+    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+    $futureEdTime = (new DateTimeImmutable('+3 days', $tz))->format('Y-m-d') . ' 21:00';
+    $futureAppTime = (new DateTimeImmutable('+4 days', $tz))->format('Y-m-d') . ' 19:00';
+    $pastUpdateTime = (new DateTimeImmutable('-2 hours', $tz))->format('Y-m-d H:i');
+
     $resTimeByEd = social_update_post($pdo, $config, $editor, $post1['id'], [
         'title' => $post1['title'],
         'body' => $post1['body'],
@@ -241,7 +246,7 @@ try {
         'image_public_url' => $post1['image_public_url'],
         'is_routine' => 1,
         'routine_category' => 'reading_group',
-        'scheduled_at' => '2026-12-10 21:00',
+        'scheduled_at' => $futureEdTime,
         'targets' => ['main:fb', 'main:ig'],
         'expected_updated_at' => $post1['updated_at'],
     ]);
@@ -249,10 +254,30 @@ try {
     assert_true($resTimeByEd['post']['approved_by'] === '', 'approved_by cleared on downgrade');
     assert_true($resTimeByEd['orphaned_image_key'] === '', 'Unchanged image preserved on downgrade');
 
-    // 7b. Approver rescheduling approved post -> stays scheduled + logs reschedule
+    // 7b. Approver rescheduling approved post -> past time rejected; future time stays scheduled + logs reschedule
     $pdo->prepare(
         "UPDATE social_posts SET status='scheduled', approved_by='approver@example.org', approved_at='2026-12-08T20:10:00+08:00', approval_type='approver' WHERE id=:id"
     )->execute([':id' => $post1['id']]);
+    $updatePastBlocked = false;
+    try {
+        social_update_post($pdo, $config, $approver, $post1['id'], [
+            'title' => $post1['title'],
+            'body' => $post1['body'],
+            'ig_body_override' => $post1['ig_body_override'],
+            'link_url' => $post1['link_url'],
+            'image_object_key' => $post1['image_object_key'],
+            'image_public_url' => $post1['image_public_url'],
+            'is_routine' => 1,
+            'routine_category' => 'reading_group',
+            'scheduled_at' => $pastUpdateTime,
+            'targets' => ['main:fb', 'main:ig'],
+            'expected_updated_at' => $resTimeByEd['post']['updated_at'],
+        ]);
+    } catch (SocialValidationException $e) {
+        $updatePastBlocked = str_contains($e->getMessage(), '不可早於或等於現在');
+    }
+    assert_true($updatePastBlocked, 'Approver rescheduling scheduled post via social_update_post to a past time must throw SocialValidationException');
+
     $resTimeByApp = social_update_post($pdo, $config, $approver, $post1['id'], [
         'title' => $post1['title'],
         'body' => $post1['body'],
@@ -262,7 +287,7 @@ try {
         'image_public_url' => $post1['image_public_url'],
         'is_routine' => 1,
         'routine_category' => 'reading_group',
-        'scheduled_at' => '2026-12-11 19:00',
+        'scheduled_at' => $futureAppTime,
         'targets' => ['main:fb', 'main:ig'],
         'expected_updated_at' => $resTimeByEd['post']['updated_at'],
     ]);

@@ -138,4 +138,23 @@ assert.strictEqual(appr.rescheduleModeForUser(editorUser, otherApproverPost), 'f
 assert.strictEqual(appr.rescheduleModeForUser(viewerUser, selfRoutinePost), 'forbidden', 'viewer cannot reschedule');
 assert.strictEqual(appr.rescheduleModeForUser(approverUser, pendingPost), 'forbidden', 'non-scheduled post cannot use reschedule');
 
+// 10. UX #2 review follow-up: isRescheduleTimeFuture & todayInTimeZone (strictly > now in site timezone)
+var fixedNow = new Date('2027-01-02T06:50:15Z'); // 2027-01-02 14:50:15 Asia/Taipei
+var fixedExactMin = new Date('2027-01-02T06:50:00Z'); // 2027-01-02 14:50:00 Asia/Taipei
+var crossDayNow = new Date('2027-01-02T16:30:00Z'); // 2027-01-03 00:30:00 Asia/Taipei
+
+assert.strictEqual(appr.todayInTimeZone(fixedNow, 'Asia/Taipei'), '2027-01-02');
+assert.strictEqual(appr.todayInTimeZone(crossDayNow, 'Asia/Taipei'), '2027-01-03', 'cross-day UTC->Taipei date flips to Jan 3');
+
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-01 23:59', fixedNow, 'Asia/Taipei'), false, 'past date rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-02 14:49', fixedNow, 'Asia/Taipei'), false, '1 min past rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-02 14:50', fixedNow, 'Asia/Taipei'), false, 'same minute (15s past) rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-02 14:50', fixedExactMin, 'Asia/Taipei'), false, 'exact current minute (00s) rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-02 14:51', fixedNow, 'Asia/Taipei'), true, '1 min in future accepted');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-03 00:30', crossDayNow, 'Asia/Taipei'), false, 'cross-day Taipei current minute rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-03 00:31', crossDayNow, 'Asia/Taipei'), true, 'cross-day Taipei +1 min accepted');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-02-29 12:00', fixedNow, 'Asia/Taipei'), false, 'invalid calendar date rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('', fixedNow, 'Asia/Taipei'), false, 'empty string rejected');
+assert.strictEqual(appr.isRescheduleTimeFuture('2027-01-02 14:51', fixedNow, 'Invalid/Zone'), true, 'invalid timezone falls back cleanly to Asia/Taipei');
+
 console.log('test_approval_queue.js: all assertions passed');
