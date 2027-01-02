@@ -736,7 +736,7 @@
     }
 
     if (p.status === 'scheduled' && BOOT.user.can_write) {
-      var reschedMode = APPR ? APPR.rescheduleModeForUser(BOOT.user, p) : 'direct';
+      var reschedMode = APPR ? APPR.rescheduleModeForUser(BOOT.user, p) : 'forbidden';
       if (reschedMode !== 'forbidden') {
         var panelId = 'reschedule-panel-' + p.id;
         var btnResched = document.createElement('button');
@@ -1223,7 +1223,7 @@
         unlock();
         if (!r2.ok || !r2.body.ok) {
           showFeedback('danger', (r2.body && r2.body.error) || '狀態轉換失敗');
-          return refreshData();
+          return refreshData().then(function () { if (saved && saved.id) loadPostIntoEditor(saved); });
         }
         showFeedback('ok', r2.body.notice || '已送出處理。');
         return refreshData().then(function () { resetFormToNew(); });

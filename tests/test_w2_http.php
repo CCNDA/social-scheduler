@@ -258,8 +258,14 @@ try {
     ], ['action' => 'posts', 'week_start' => '2026-12-07', 'week_end' => '2026-12-13'], [], []);
     assert_true($resList['status'] === 200 && count($resList['body']['posts']) === 1, 'GET posts returns created draft in week range');
 
-    // 7. HTTP API reschedule_post rejects past time (400) and accepts future time (200)
-    $resApprove = social_handle_api_request($config, $pdo, [
+    // 7. HTTP API approve_post rejects past time (400), accepts future time (200), then reschedule_post rejects past (400) and accepts future (200)
+    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+    $futureApproveTime = (new DateTimeImmutable('+1 day', $tz))->format('Y-m-d') . ' 19:00';
+    $pastApiTime = (new DateTimeImmutable('-30 minutes', $tz))->format('Y-m-d H:i');
+    $futureApiTime = (new DateTimeImmutable('+2 days', $tz))->format('Y-m-d') . ' 20:15';
+
+    // $createdPost still has past scheduled_at ('2026-12-10 19:00') -> approve_post must return 400 and leave it in draft
+    $resApprovePast = social_handle_api_request($config, $pdo, [
         'REQUEST_METHOD' => 'POST',
         'HTTP_ORIGIN' => 'https://social.example.org',
         'HTTP_X_CSRF_TOKEN' => $csrf,
@@ -268,12 +274,43 @@ try {
         'id' => $createdPost['id'],
         'expected_updated_at' => $resEditA['body']['post']['updated_at'],
     ]));
-    assert_true($resApprove['status'] === 200 && $resApprove['body']['post']['status'] === 'scheduled', 'Approver approves post to scheduled via API');
-    $schedPost = $resApprove['body']['post'];
+    assert_true(
+        $resApprovePast['status'] === 400
+        && $resApprovePast['body']['ok'] === false
+        && str_contains((string) ($resApprovePast['body']['error'] ?? ''), '時間已過，請改成未來的時間再核可。'),
+        'API approve_post must return 400 with exact hint when post scheduled_at is in the past'
+    );
 
-    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
-    $pastApiTime = (new DateTimeImmutable('-30 minutes', $tz))->format('Y-m-d H:i');
-    $futureApiTime = (new DateTimeImmutable('+2 days', $tz))->format('Y-m-d') . ' 20:15';
+    // Update scheduled_at to a future time, then approve_post succeeds (200)
+    $resMoveFuture = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'editor@example.org',
+    ], ['action' => 'save_post'], [], [], json_encode([
+        'id' => $createdPost['id'],
+        'expected_updated_at' => $resEditA['body']['post']['updated_at'],
+        'title' => 'A 先改標題',
+        'body' => "第一段\n\n第二段",
+        'image_object_key' => $media['object_key'],
+        'is_routine' => 1,
+        'routine_category' => 'event_digest',
+        'scheduled_at' => $futureApproveTime,
+        'targets' => ['main:fb', 'main:ig'],
+    ], JSON_UNESCAPED_UNICODE));
+    assert_true($resMoveFuture['status'] === 200, 'Editor updates draft scheduled_at to future time before approval');
+
+    $resApprove = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'approve_post'], [], [], json_encode([
+        'id' => $createdPost['id'],
+        'expected_updated_at' => $resMoveFuture['body']['post']['updated_at'],
+    ]));
+    assert_true($resApprove['status'] === 200 && $resApprove['body']['post']['status'] === 'scheduled', 'Approver approves future-scheduled post via API');
+    $schedPost = $resApprove['body']['post'];
 
     $resPastApi = social_handle_api_request($config, $pdo, [
         'REQUEST_METHOD' => 'POST',

@@ -58,6 +58,12 @@ try {
     $img1Path = social_local_media_path($config, $img1['object_key']);
     assert_true(is_file($img1Path), 'Uploaded image exists on local disk');
 
+    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
+    $futureNonTime = (new DateTimeImmutable('+2 days', $tz))->format('Y-m-d') . ' 19:00';
+    $futureRoutTime = (new DateTimeImmutable('+4 days', $tz))->format('Y-m-d') . ' 19:00';
+    $futureRejTime = (new DateTimeImmutable('+6 days', $tz))->format('Y-m-d') . ' 19:00';
+    $futureCleanTime = (new DateTimeImmutable('+7 days', $tz))->format('Y-m-d') . ' 19:00';
+
     // 1. Non-routine flow: draft -> submit -> reject (empty reason blocked) -> reject (valid reason preserves image) -> resubmit -> approver approve
     $pNon = social_create_post($pdo, $config, $editor, [
         'title' => '年度重要合作公告',
@@ -65,7 +71,7 @@ try {
         'image_object_key' => $img1['object_key'],
         'image_public_url' => $img1['public_url'],
         'is_routine' => 0,
-        'scheduled_at' => '2026-12-15 19:00',
+        'scheduled_at' => $futureNonTime,
         'targets' => ['main:fb', 'main:ig'],
     ])['post'];
 
@@ -105,7 +111,7 @@ try {
         'image_object_key' => $img1['object_key'],
         'image_public_url' => $img1['public_url'],
         'is_routine' => 0,
-        'scheduled_at' => '2026-12-15 19:00',
+        'scheduled_at' => $futureNonTime,
         'targets' => ['main:fb', 'main:ig'],
         'expected_updated_at' => $staleApproveVer,
     ]);
@@ -160,14 +166,13 @@ try {
         'image_public_url' => $img2['public_url'],
         'is_routine' => 1,
         'routine_category' => 'reading_group',
-        'scheduled_at' => '2026-12-17 19:00',
+        'scheduled_at' => $futureRoutTime,
         'targets' => ['main:fb', 'main:ig'],
     ])['post'];
 
     $selfRes = social_approve_post($pdo, $config, $editor, $pRout['id'], (string) $pRout['updated_at']);
     assert_true($selfRes['post']['status'] === 'scheduled' && $selfRes['post']['approval_type'] === 'self_routine', 'Editor self-approves routine post');
 
-    $tz = new DateTimeZone((string) ($config['timezone'] ?? 'Asia/Taipei'));
     $futureResched1 = (new DateTimeImmutable('+3 days', $tz))->format('Y-m-d') . ' 21:00';
     $futureResched2 = (new DateTimeImmutable('+5 days', $tz))->format('Y-m-d') . ' 19:30';
     $pastHour = (new DateTimeImmutable('-1 hour', $tz))->format('Y-m-d H:i');
@@ -307,7 +312,7 @@ try {
         'image_object_key' => $img1['object_key'],
         'image_public_url' => $img1['public_url'],
         'is_routine' => 0,
-        'scheduled_at' => '2026-12-26 19:00',
+        'scheduled_at' => $futureRejTime,
         'targets' => ['main:fb'],
     ])['post'];
     $subRej = social_submit_post($pdo, $config, $editor, $pRejToRout['id'])['post'];
@@ -322,7 +327,7 @@ try {
         'image_public_url' => $img1['public_url'],
         'is_routine' => 1,
         'routine_category' => 'reading_group',
-        'scheduled_at' => '2026-12-26 19:00',
+        'scheduled_at' => $futureRejTime,
         'targets' => ['main:fb'],
         'expected_updated_at' => (string) $afterRej['updated_at'],
     ])['post'];
@@ -359,7 +364,7 @@ try {
         'image_public_url' => $img1['public_url'],
         'is_routine' => 1,
         'routine_category' => 'reading_group',
-        'scheduled_at' => '2026-12-26 19:00',
+        'scheduled_at' => $futureRejTime,
         'targets' => ['main:fb'],
         'expected_updated_at' => (string) $resubCleared['updated_at'],
     ])['post'];
@@ -388,7 +393,7 @@ try {
         'image_public_url' => $img1['public_url'],
         'is_routine' => 1,
         'routine_category' => 'reading_group',
-        'scheduled_at' => '2026-12-27 19:00',
+        'scheduled_at' => $futureCleanTime,
         'targets' => ['main:fb'],
     ])['post'];
     assert_true(empty($pCleanRoutine['was_rejected']), 'Never-rejected routine draft has was_rejected=false');
@@ -407,6 +412,130 @@ try {
         $retrySentBlocked = str_contains($e->getMessage(), 'remote_post_id');
     }
     assert_true($retrySentBlocked, 'social_retry_post must refuse retrying failed targets that already have remote_post_id');
+
+    // 9. social_approve_post MUST reject past or current-minute scheduled_at across all approval paths (PR #9 review follow-up)
+    $pastTwoHours = (new DateTimeImmutable('-2 hours', $tz))->format('Y-m-d H:i');
+    $nowMinute = (new DateTimeImmutable('now', $tz))->format('Y-m-d H:i');
+    $futureFixed = (new DateTimeImmutable('+8 days', $tz))->format('Y-m-d') . ' 10:00';
+
+    // 9a. Scheduled post -> edit content + past time (downgrades to draft) -> resubmit -> approver approve MUST fail (400) & leave DB untouched
+    $pLoop = social_create_post($pdo, $config, $editor, [
+        'title' => '繞道改內容與過去時間防呆測試',
+        'body' => '原本是未來時間並已核可。',
+        'is_routine' => 0,
+        'scheduled_at' => $futureFixed,
+        'targets' => ['events:fb'],
+    ])['post'];
+    $pLoopSub = social_submit_post($pdo, $config, $editor, $pLoop['id'])['post'];
+    $pLoopApp = social_approve_post($pdo, $config, $approver, $pLoop['id'], (string) $pLoopSub['updated_at'])['post'];
+    assert_true($pLoopApp['status'] === 'scheduled', 'Post initially scheduled at future time');
+
+    $pLoopDowngraded = social_update_post($pdo, $config, $editor, $pLoop['id'], [
+        'title' => '繞道改內容與過去時間防呆測試',
+        'body' => '同時改內文並把時間改成兩小時前，退回草稿。',
+        'is_routine' => 0,
+        'scheduled_at' => $pastTwoHours,
+        'targets' => ['events:fb'],
+        'expected_updated_at' => (string) $pLoopApp['updated_at'],
+    ])['post'];
+    assert_true($pLoopDowngraded['status'] === 'draft', 'Simultaneous content+time edit downgrades scheduled post to draft');
+    $pLoopResub = social_submit_post($pdo, $config, $editor, $pLoop['id'])['post'];
+    assert_true($pLoopResub['status'] === 'pending_approval', 'Downgraded past-time draft resubmitted to pending_approval');
+    $loopAuditCount = count($pLoopResub['audit_logs']);
+
+    $loopApproveBlocked = false;
+    try {
+        social_approve_post($pdo, $config, $approver, $pLoop['id'], (string) $pLoopResub['updated_at']);
+    } catch (SocialValidationException $e) {
+        $loopApproveBlocked = str_contains($e->getMessage(), '時間已過，請改成未來的時間再核可。');
+    }
+    assert_true($loopApproveBlocked, 'Approver approving downgraded-then-resubmitted past-time post must throw SocialValidationException with exact hint');
+
+    $afterLoopBlocked = social_get_post($pdo, $pLoop['id']);
+    assert_true(
+        $afterLoopBlocked !== null
+        && $afterLoopBlocked['status'] === 'pending_approval'
+        && $afterLoopBlocked['approved_by'] === ''
+        && $afterLoopBlocked['updated_at'] === $pLoopResub['updated_at']
+        && count($afterLoopBlocked['audit_logs']) === $loopAuditCount,
+        'Blocked past-time approval must leave post in pending_approval with untouched updated_at and audit_logs'
+    );
+
+    // 9b. Brand-new post with past time -> submit -> approver approve via HTTP API MUST return 400 with exact hint & leave DB untouched
+    $pNewPast = social_create_post($pdo, $config, $editor, [
+        'title' => '新建過去時間貼文防呆測試',
+        'body' => '新建時填過去時間，送審後主管核可應被擋。',
+        'is_routine' => 0,
+        'scheduled_at' => $pastTwoHours,
+        'targets' => ['events:fb'],
+    ])['post'];
+    $pNewPastSub = social_submit_post($pdo, $config, $editor, $pNewPast['id'])['post'];
+    $newPastAuditCount = count($pNewPastSub['audit_logs']);
+
+    $apiPastApp = social_handle_api_request($config, $pdo, [
+        'REQUEST_METHOD' => 'POST',
+        'HTTP_ORIGIN' => 'https://social.example.org',
+        'HTTP_X_CSRF_TOKEN' => $csrf,
+        'HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL' => 'approver@example.org',
+    ], ['action' => 'approve_post'], [], [], json_encode([
+        'id' => $pNewPast['id'],
+        'expected_updated_at' => (string) $pNewPastSub['updated_at'],
+    ]));
+    assert_true(
+        $apiPastApp['status'] === 400
+        && $apiPastApp['body']['ok'] === false
+        && str_contains((string) ($apiPastApp['body']['error'] ?? ''), '時間已過，請改成未來的時間再核可。'),
+        'API approve_post for brand-new past-time post must return 400 with exact hint'
+    );
+    $afterNewPastApi = social_get_post($pdo, $pNewPast['id']);
+    assert_true(
+        $afterNewPastApi !== null
+        && $afterNewPastApi['status'] === 'pending_approval'
+        && $afterNewPastApi['approved_by'] === ''
+        && $afterNewPastApi['updated_at'] === $pNewPastSub['updated_at']
+        && count($afterNewPastApi['audit_logs']) === $newPastAuditCount,
+        'API 400 past-time approve_post must leave post untouched'
+    );
+
+    // 9c. Brand-new routine post with past or current-minute time -> editor self-approve MUST fail (400) & stay draft; updating to future time succeeds
+    foreach ([$pastTwoHours, $nowMinute] as $badApproveTime) {
+        $pRoutPast = social_create_post($pdo, $config, $editor, [
+            'title' => '例行過去時間自核防呆測試',
+            'body' => '確認例行自核與當下分鐘也會被擋。',
+            'is_routine' => 1,
+            'routine_category' => 'reading_group',
+            'scheduled_at' => $badApproveTime,
+            'targets' => ['events:fb'],
+        ])['post'];
+        $routPastBlocked = false;
+        try {
+            social_approve_post($pdo, $config, $editor, $pRoutPast['id'], (string) $pRoutPast['updated_at']);
+        } catch (SocialValidationException $e) {
+            $routPastBlocked = str_contains($e->getMessage(), '時間已過，請改成未來的時間再核可。');
+        }
+        assert_true($routPastBlocked, "Editor self-approving routine post with past/current time ({$badApproveTime}) must throw SocialValidationException");
+        $afterRoutPast = social_get_post($pdo, $pRoutPast['id']);
+        assert_true(
+            $afterRoutPast !== null
+            && $afterRoutPast['status'] === 'draft'
+            && $afterRoutPast['approved_by'] === ''
+            && $afterRoutPast['updated_at'] === $pRoutPast['updated_at'],
+            'Blocked self-approve must leave routine draft untouched'
+        );
+    }
+
+    // Updating the blocked post to a future time allows approval cleanly
+    $pLoopFixedDraft = social_update_post($pdo, $config, $editor, $pLoop['id'], [
+        'title' => '繞道改內容與過去時間防呆測試',
+        'body' => '已改回未來時間，重新送審核可。',
+        'is_routine' => 0,
+        'scheduled_at' => $futureFixed,
+        'targets' => ['events:fb'],
+        'expected_updated_at' => (string) $pLoopResub['updated_at'],
+    ])['post'];
+    $pLoopFixedSub = social_submit_post($pdo, $config, $editor, $pLoop['id'])['post'];
+    $pLoopFixedApp = social_approve_post($pdo, $config, $approver, $pLoop['id'], (string) $pLoopFixedSub['updated_at'])['post'];
+    assert_true($pLoopFixedApp['status'] === 'scheduled' && $pLoopFixedApp['approval_type'] === 'approver', 'Post approves cleanly once updated to a future time');
 
     echo "OK: W3 approval workflow, reject guard, reschedule, cancel+cleanup, selective retry, notifier contract, and audit immutability verified\n";
 } finally {
