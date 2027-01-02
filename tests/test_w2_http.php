@@ -80,6 +80,9 @@ try {
     assert_true(str_contains($html, 'id="cal-mode-month" aria-pressed="false">月檢視</button>'), 'Calendar offers month view toggle');
     assert_true(str_contains($html, 'src="assets/calendar.js?v='), 'Page loads calendar.js helper before app.js');
     assert_true(strpos($html, 'assets/calendar.js') < strpos($html, 'assets/app.js'), 'calendar.js is loaded before app.js');
+    assert_true(str_contains($html, 'src="assets/approval.js?v='), 'Page loads approval.js helper before app.js');
+    assert_true(strpos($html, 'assets/approval.js') < strpos($html, 'assets/app.js'), 'approval.js is loaded before app.js');
+    assert_true(str_contains($html, 'id="approval-deeplink-notice"'), 'Approval panel includes deep-link status notice container');
 
     // 2. Service token (no email header) denied with 403 on both GET and POST
     $resSvcGet = social_handle_api_request($config, $pdo, [

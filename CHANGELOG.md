@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`) and matches the `VE
 
 ---
 
+## [0.4.1] - 2026-12-26 —— UX #1：待核可佇列分區置頂與通知連結自動定位高亮
+
+- 新增純前端輔助模組 `public/assets/approval.js`（`partitionApprovalQueue`、`parseApprovalDeepLink`、`findPostGroup`、`defaultScheduledOpen`、`visibleSectionsForFilter`）並於 `public/index.php` 載入，搭配 Node 單元測試 `tests/test_approval_queue.js`（含無效 `post_id`、排序、收合與篩選陰性對照）。
+- 重構「待核可與排程管理」佇列為三層緊急度分區（① 待核可置頂 → ② 失敗待處理 → ③ 已核可排程可收合區塊）並新增快速篩選膠囊列（全部／待核可／失敗待處理／已核可排程）；有待核可或失敗貼文時預設收合已核可排程，確保主管開啟即見待審件。
+- 佇列卡片新增 `data-post-id` 與高亮樣式，支援通知連結 `?tab=approval&post_id=N` 自動切換分頁、展開所屬分區（含已核可排程自動展開）、平滑捲動至定位並高亮邊框（尊重 `prefers-reduced-motion`）；若該貼文已不在待核可佇列中則顯示中文狀態提示與快捷檢視入口。
+
 ## [0.4.0] - 2026-12-25 —— W4 Direct Meta Graph API Dispatcher & WAL Hot Backup
 
 - Implement single-path local scheduler direct dispatch engine (`tools/social_dispatch.py`) with SQLite `BEGIN IMMEDIATE` atomic target claim locking, SQL-level W3 approval re-verification (`NOT_APPROVED` guard), stale `dispatching` (>15 min) watchdog alerts, retry-only full-text 5-minute duplicate guard, all 3 Facebook posting modes (`photos`+appended link / link-card `feed` / text-only `feed`), `META_FB_UNPUBLISHED_TEST_MODE=true` (`published=false`), Instagram two-step container polling (up to 30s, `IN_PROGRESS`/`9007` not consuming retries, `PUBLISHED` resolving real media ID), fatal auth/permission (190/10/102/200-299) immediate tick abort + stderr alert + non-zero exit, rate-limit (4/17/32/613) cooldown backoff without consuming retries, non-`MetaGraphError` isolation (`INTERNAL`), `chmod 600` token-file permission verification, `Authorization: Bearer` header auth, `--dry-run`, and token/secret masking.
