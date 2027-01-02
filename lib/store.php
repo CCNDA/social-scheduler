@@ -977,7 +977,7 @@ function social_approve_post(PDO $pdo, array $config, array $user, int $postId, 
             (string) $existing['scheduled_at'],
             $config,
             null,
-            '時間已過，請改時間，或按立即發布。'
+            '時間已過，請改成未來的時間再核可。'
         );
 
         $now = social_next_updated_at($config, (string) $existing['updated_at']);

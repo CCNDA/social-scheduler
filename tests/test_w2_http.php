@@ -277,7 +277,7 @@ try {
     assert_true(
         $resApprovePast['status'] === 400
         && $resApprovePast['body']['ok'] === false
-        && str_contains((string) ($resApprovePast['body']['error'] ?? ''), '時間已過，請改時間，或按立即發布'),
+        && str_contains((string) ($resApprovePast['body']['error'] ?? ''), '時間已過，請改成未來的時間再核可。'),
         'API approve_post must return 400 with exact hint when post scheduled_at is in the past'
     );
 

@@ -447,7 +447,7 @@ try {
     try {
         social_approve_post($pdo, $config, $approver, $pLoop['id'], (string) $pLoopResub['updated_at']);
     } catch (SocialValidationException $e) {
-        $loopApproveBlocked = str_contains($e->getMessage(), '時間已過，請改時間，或按立即發布');
+        $loopApproveBlocked = str_contains($e->getMessage(), '時間已過，請改成未來的時間再核可。');
     }
     assert_true($loopApproveBlocked, 'Approver approving downgraded-then-resubmitted past-time post must throw SocialValidationException with exact hint');
 
@@ -484,7 +484,7 @@ try {
     assert_true(
         $apiPastApp['status'] === 400
         && $apiPastApp['body']['ok'] === false
-        && str_contains((string) ($apiPastApp['body']['error'] ?? ''), '時間已過，請改時間，或按立即發布'),
+        && str_contains((string) ($apiPastApp['body']['error'] ?? ''), '時間已過，請改成未來的時間再核可。'),
         'API approve_post for brand-new past-time post must return 400 with exact hint'
     );
     $afterNewPastApi = social_get_post($pdo, $pNewPast['id']);
@@ -511,7 +511,7 @@ try {
         try {
             social_approve_post($pdo, $config, $editor, $pRoutPast['id'], (string) $pRoutPast['updated_at']);
         } catch (SocialValidationException $e) {
-            $routPastBlocked = str_contains($e->getMessage(), '時間已過，請改時間，或按立即發布');
+            $routPastBlocked = str_contains($e->getMessage(), '時間已過，請改成未來的時間再核可。');
         }
         assert_true($routPastBlocked, "Editor self-approving routine post with past/current time ({$badApproveTime}) must throw SocialValidationException");
         $afterRoutPast = social_get_post($pdo, $pRoutPast['id']);
